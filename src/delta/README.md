@@ -12,12 +12,42 @@ directory `images/delta/`, at commit
 (18 Dec 2026). Licence: AGPL-3.0, the same as openBalena (see `LICENSE` in the
 repository root).
 
-Files imported unchanged: `Dockerfile`, `entrypoint.sh`, `lib.mjs`, `server.mjs`,
-`lib.test.mjs`.
+Imported files: `Dockerfile`, `entrypoint.sh`, `lib.mjs`, `server.mjs`, `lib.test.mjs`.
+
+## Configuration
+
+In openBalena's docker compose the service needs no settings of its own. It takes `DNS_TLD` from
+`.env` and reads the rest from the volumes the stack already shares:
+
+| Setting | Default | Source in compose |
+| --- | --- | --- |
+| `DNS_TLD` | required unless `BALENA_TLD` is set | `.env` |
+| `BALENA_TLD` | `DNS_TLD`, prefixed with `BALENA_DEVICE_UUID.` when that is set | |
+| `CONF` | `/balena/<tld>.env` | volume `resin-data:/balena` |
+| `TOKEN_AUTH_BUILDER_TOKEN` | key of the same name in `CONF` | |
+| `REGISTRY_HOST` | `REGISTRY2_HOST` in `CONF`, else `registry2.<tld>` | |
+| `TOKEN_AUTH_PUB_FILE` | `/certs/private/api.<tld>.pem` | volume `certs-data:/certs` |
+| `CA_BUNDLE` | `/certs/ca-bundle.pem` | volume `certs-data:/certs` |
+| `CONFIG_WAIT_SECONDS` | `300` | |
+| `PORT` | `8080` | |
+
+Other services write the env file and the certificates some time after the stack starts. The
+entrypoint waits up to `CONFIG_WAIT_SECONDS` for the builder token and the API certificate, then
+exits with a message naming what is missing.
+
+The server listens on plain HTTP on `PORT` (8080). `GET /ping` answers 200 while balena-engine
+responds, and 503 otherwise. Kubernetes deployments set `BALENA_TLD`, `REGISTRY_HOST`,
+`TOKEN_AUTH_BUILDER_TOKEN` and `TOKEN_AUTH_PUB_FILE` directly.
 
 ## Local changes
 
-None yet. List every change to the imported files here, newest first.
+Newest first. List every change to the imported files here.
+
+- `entrypoint.sh`: resolve the configuration from `DNS_TLD`, `/balena/<tld>.env` and `/certs`,
+  wait for the builder token and the API certificate, and stop with a clear message when they
+  never appear (T1.2).
+- `server.mjs`: read the API certificate at startup and exit with a clear message when it is
+  missing or unreadable; a missing required variable prints one line, not a stack trace (T1.2).
 
 ## Build and test
 
