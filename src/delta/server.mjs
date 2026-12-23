@@ -244,7 +244,6 @@ const server = http.createServer(async (req, res) => {
         }),
       log,
     );
-    log(`${a.status} ${a.state}${a.why ? ` (${a.why})` : ''} ${client} ${src} -> ${dest}`);
     const key = `status="${a.status}",state="${a.state}"`;
     counts.requests.set(key, (counts.requests.get(key) ?? 0) + 1);
     event({ event: 'request', status: a.status, result: a.state, why: a.why, src, dest, client, seconds: (Date.now() - started) / 1000 });
