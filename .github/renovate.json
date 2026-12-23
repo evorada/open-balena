@@ -27,6 +27,26 @@
       ],
       "datasourceTemplate": "aws-machine-image",
       "versioningTemplate": "aws-machine-image"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^src/delta/Dockerfile$/"
+      ],
+      "matchStrings": [
+        "ARG BALENA_ENGINE_VERSION=(?<currentValue>v[0-9.]+)"
+      ],
+      "depNameTemplate": "balena-os/balena-engine",
+      "datasourceTemplate": "github-releases"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "A new balena-engine can change the delta API route: run the delta end-to-end check before merging",
+      "matchPackageNames": [
+        "balena-os/balena-engine"
+      ],
+      "automerge": false
     }
   ]
 }
