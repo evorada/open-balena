@@ -82,9 +82,31 @@ switch deltas off for every fleet at once, stop the service: `docker compose sto
 - A base image under a moving tag (`alpine:3`, `node:22`) can change between two builds of your
   release. The delta then contains the whole new base image. Pin base images by digest:
   `FROM alpine:3.20@sha256:…`.
-- Deltas are never deleted from the registry. They share most storage with the images, so each one
-  costs about its download size.
+- A delta older than `DELTA_MAX_AGE_DAYS` is deleted and built again if a device still needs it: see
+  [Old deltas](#old-deltas).
 - Tested with one device type (generic-amd64) and single-container releases.
+
+## Old deltas
+
+Once a day (and one minute after it starts) the `delta` service deletes deltas from the registry
+that are older than `DELTA_MAX_AGE_DAYS` (default 30) and that no device was given since the last
+run. Set it to `0` to keep every delta. A deleted delta that a device asks for again is built again;
+that device waits for one build.
+
+The service deletes only images tagged `delta-<hash>` that carry the engine's delta label. Release
+images are never touched. To delete, it signs its own registry token with the API's token key on
+the `certs-data` volume, because the builder token it normally uses may not delete. Without that key
+(`TOKEN_AUTH_KEY_FILE`, `TOKEN_AUTH_KID_FILE`) the cleanup is off and the log says so.
+
+Deleting a delta removes its tag and manifest. The registry frees the storage only when its garbage
+collection runs, which nothing in the stack does by itself:
+
+```bash
+docker compose exec registry docker-registry garbage-collect /etc/docker-registry.yml
+```
+
+Run it when no release is being pushed: an upload in progress can lose layers. Add `--dry-run` to
+see what it would remove. It also removes layers of image repositories the API has deleted.
 
 ## Check the access rules
 
