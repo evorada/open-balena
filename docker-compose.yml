@@ -8,6 +8,7 @@ volumes:
   cert-manager-data: {}
   certs-data: {}
   db-data: {}
+  delta-engine-data: {}
   pki-data: {}
   redis-data: {}
   resin-data: {}
@@ -130,6 +131,25 @@ services:
       REGISTRY2_S3_FORCEPATHSTYLE: "true"
       REGISTRY2_STORAGEPATH: /data
       TOKENS_CONFIG: REGISTRY2_SECRETKEY:hex
+
+  # delta updates (balena-engine v3 deltas), see src/delta/README.md
+  delta:
+    <<: *base-service
+    build: src/delta
+    # balena-engine runs inside to pull images and create the deltas
+    privileged: true
+    volumes:
+      - certs-data:/certs:ro
+      - resin-data:/balena:ro
+      - delta-engine-data:/var/lib/balena-engine
+    depends_on:
+      - api
+      - registry
+    healthcheck:
+      <<: *default-healthcheck
+      test: curl --silent --fail localhost:8080/ping
+      # the entrypoint waits up to CONFIG_WAIT_SECONDS (300) for the token and the certificates
+      start_period: 300s
 
   # https://github.com/balena-io/open-balena-vpn
   vpn:
