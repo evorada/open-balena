@@ -30,10 +30,17 @@ In openBalena's docker compose the service needs no settings of its own. It take
 | `CA_BUNDLE` | `/certs/ca-bundle.pem` | volume `certs-data:/certs` |
 | `CONFIG_WAIT_SECONDS` | `300` | |
 | `PORT` | `8080` | |
+| `ENGINE_DATA` | `/var/lib/balena-engine` | give it a volume |
+| `MIN_FREE_GB` | `2` | |
 
 Other services write the env file and the certificates some time after the stack starts. The
 entrypoint waits up to `CONFIG_WAIT_SECONDS` for the builder token and the API certificate, then
 exits with a message naming what is missing.
+
+Disk use: every build removes the images it pulled and the delta it made, then prunes unattached
+layers. The entrypoint prunes everything at startup. A build that would start with less than
+`MIN_FREE_GB` free in `ENGINE_DATA` fails at once, so devices get 400 and do a regular pull (the
+failure is remembered for `FAILURE_TTL_SECONDS`).
 
 The server listens on plain HTTP on `PORT` (8080). `GET /ping` answers 200 while balena-engine
 responds, and 503 otherwise. Kubernetes deployments set `BALENA_TLD`, `REGISTRY_HOST`,

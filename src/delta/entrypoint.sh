@@ -64,6 +64,10 @@ until balena-engine --host "unix://${ENGINE_SOCKET:-/var/run/balena-engine.sock}
   sleep 1
 done
 
+# leftovers of a build that was killed (restart, OOM): this engine holds nothing worth keeping
+balena-engine --host "unix://${ENGINE_SOCKET:-/var/run/balena-engine.sock}" system prune --all --force >/dev/null 2>&1 ||
+  echo "delta: prune at startup failed" >&2
+
 node /app/server.mjs &
 server=$!
 trap 'kill $server $engine 2>/dev/null' EXIT INT TERM
