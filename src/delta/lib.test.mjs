@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { test } from 'node:test';
 import {
   answer, checkToken, createJobs,
-  createLimiter, decide, deltaRef, isSupervisor, parseRef, respond, tokenState,
+  createLimiter, decide, deltaRef, isSupervisor, parseRef, prometheus, respond, tokenState,
 } from './lib.mjs';
 
 const D = 'sha256:' + 'a'.repeat(64);
@@ -269,4 +269,24 @@ test('limits: one token subject starts at most maxPerHour builds, then 400 until
   assert.equal((await h.get(device('d_two'), pair(3))).status, 504); // another device is not affected
   h.clock += 3600_000;
   assert.equal((await h.get(device('d_one'), pair(4))).status, 504);
+});
+
+test('metrics: onBuild reports each build, prometheus() renders plain and labelled values', async () => {
+  const seen = [];
+  let fail = false;
+  const jobs = createJobs({
+    run: async () => { if (fail) throw new Error('boom'); return { bytes: 7 }; },
+    buildTimeoutMs: 1000, failureTtlMs: 1000, onBuild: (b) => seen.push(b),
+  });
+  jobs.enqueue({ src: 'a', dest: 'b', ref: 'r1' });
+  await tick();
+  fail = true;
+  jobs.enqueue({ src: 'a', dest: 'c', ref: 'r2' });
+  await tick();
+  assert.deepEqual(seen.map((b) => [b.ref, b.ok, b.bytes, b.error]), [['r1', true, 7, undefined], ['r2', false, undefined, 'boom']]);
+  assert.equal(jobs.waiting(), 0);
+  assert.equal(
+    prometheus({ a_total: { help: 'A.', type: 'counter', value: 2 }, b: { help: 'B.', type: 'gauge', values: [['x="1"', 3]] } }),
+    '# HELP a_total A.\n# TYPE a_total counter\na_total 2\n# HELP b B.\n# TYPE b gauge\nb{x="1"} 3\n',
+  );
 });

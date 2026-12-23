@@ -48,6 +48,12 @@ Limits: with `MAX_QUEUE` builds waiting, or after one device (the token's `sub`)
 `MAX_BUILDS_PER_HOUR` builds in the last hour, a request for a delta that is not built yet gets 400 and
 the device does a regular pull. Deltas that exist or are being built are still answered.
 
+Monitoring: `GET /metrics` on port 8080 gives Prometheus metrics (builds, failures, build seconds,
+queue length, free disk, requests by status). It answers on the internal network only: a request that
+came through haproxy gets 404. `alerts.yml` has starting alert rules; `promtool test rules
+alerts.test.yml` checks them. Every request and every build also logs one JSON line (`"event":
+"request"` or `"build"`) with source, destination, result and duration.
+
 The server listens on plain HTTP on `PORT` (8080). `GET /ping` answers 200 while balena-engine
 responds, and 503 otherwise. Kubernetes deployments set `BALENA_TLD`, `REGISTRY_HOST`,
 `TOKEN_AUTH_BUILDER_TOKEN` and `TOKEN_AUTH_PUB_FILE` directly.

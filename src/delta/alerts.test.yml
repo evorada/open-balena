@@ -1,0 +1,27 @@
+# promtool test rules alerts.test.yml
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: delta_min_free_bytes
+        values: 2147483648x30
+      # 10 GB free, then 3 GB (below 2 x 2 GB) from minute 5
+      - series: delta_engine_free_bytes
+        values: 10737418240x4 3221225472x25
+      - series: delta_builds_total
+        values: 0+1x30
+      - series: delta_build_failures_total
+        values: 0x30
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DeltaLowDisk
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: DeltaLowDisk
+        exp_alerts:
+          - exp_labels: { severity: warning }
+            exp_annotations: { summary: Delta service is running out of disk for builds }
+      - eval_time: 20m
+        alertname: DeltaBuildFailures
+        exp_alerts: []
