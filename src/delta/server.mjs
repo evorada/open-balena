@@ -14,7 +14,10 @@ import { answer, checkToken, deltaRef, isSupervisor, parseRef } from './lib.mjs'
 
 const env = (name, fallback) => {
   const v = process.env[name] ?? fallback;
-  if (v == null || v === '') throw new Error(`${name} is required`);
+  if (v == null || v === '') {
+    console.error(`delta: ${name} is required`);
+    process.exit(1);
+  }
   return v;
 };
 const TLD = env('BALENA_TLD');
@@ -155,6 +158,12 @@ const enqueue = (src, dest, ref) => {
 // ---- HTTP ----
 
 const readPublicKey = () => crypto.createPublicKey(fs.readFileSync(PUBKEY_FILE));
+try {
+  readPublicKey(); // fail at startup, not on the first request
+} catch (e) {
+  console.error(`delta: cannot read the API token-auth certificate ${PUBKEY_FILE}: ${e.message}`);
+  process.exit(1);
+}
 
 const deltaState = async (src, dest, authorization) => {
   const s = parseRef(src);

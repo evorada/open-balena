@@ -1,9 +1,44 @@
 #!/bin/sh
-# Start balena-engine (no containers are run: no bridge, no iptables), then the delta server.
+# Resolve the configuration, start balena-engine (no containers are run: no bridge, no iptables),
+# then the delta server.
 set -eu
-TLD=${BALENA_TLD:?}
-REGISTRY_HOST=${REGISTRY_HOST:-registry2.$TLD}
+
+# ---- configuration ----
+# Kubernetes (Helm) passes BALENA_TLD, REGISTRY_HOST, TOKEN_AUTH_BUILDER_TOKEN and TOKEN_AUTH_PUB_FILE.
+# openBalena compose passes only DNS_TLD (.env): the rest comes from what the stack already shares,
+# /balena/<tld>.env (volume resin-data) and /certs (volume certs-data).
+# As in the other openBalena services, BALENA_TLD is another name for DNS_TLD, and openBalena on
+# balenaOS prefixes its names with the device UUID (see src/balena-tests/balena.sh).
+DNS_TLD=${DNS_TLD:-${BALENA_TLD:?set DNS_TLD (openBalena compose) or BALENA_TLD}}
+BALENA_TLD=${BALENA_DEVICE_UUID:+$BALENA_DEVICE_UUID.}$DNS_TLD
+TLD=$BALENA_TLD
+CONF=${CONF:-/balena/$TLD.env}
 CA=${CA_BUNDLE:-/certs/ca-bundle.pem}
+TOKEN_AUTH_PUB_FILE=${TOKEN_AUTH_PUB_FILE:-/certs/private/api.$TLD.pem}
+
+# The env file and the certificates are written by other services some time after the stack starts.
+conf_var() { sed -n "s/^$1=//p" "$CONF" 2>/dev/null | tail -n 1; }
+missing() {
+  [ -n "${TOKEN_AUTH_BUILDER_TOKEN:-}" ] || [ -n "$(conf_var TOKEN_AUTH_BUILDER_TOKEN)" ] ||
+    { echo "builder token (TOKEN_AUTH_BUILDER_TOKEN, or that key in $CONF)"; return; }
+  [ -s "$TOKEN_AUTH_PUB_FILE" ] || { echo "API token-auth certificate $TOKEN_AUTH_PUB_FILE"; return; }
+  # compose (token not passed in): cert-manager links the CA bundle just after the API certificate
+  [ -n "${TOKEN_AUTH_BUILDER_TOKEN:-}" ] || [ -s "$CA" ] || { echo "CA bundle $CA"; return; }
+}
+waited=0
+while what=$(missing) && [ -n "$what" ]; do
+  if [ "$waited" -ge "${CONFIG_WAIT_SECONDS:-300}" ]; then
+    echo "delta: giving up after ${waited}s, still missing: $what" >&2
+    exit 1
+  fi
+  [ $((waited % 30)) -ne 0 ] || echo "delta: waiting for $what"
+  sleep 5
+  waited=$((waited + 5))
+done
+TOKEN_AUTH_BUILDER_TOKEN=${TOKEN_AUTH_BUILDER_TOKEN:-$(conf_var TOKEN_AUTH_BUILDER_TOKEN)}
+REGISTRY_HOST=${REGISTRY_HOST:-$(conf_var REGISTRY2_HOST)}
+REGISTRY_HOST=${REGISTRY_HOST:-registry2.$TLD}
+export BALENA_TLD REGISTRY_HOST TOKEN_AUTH_BUILDER_TOKEN TOKEN_AUTH_PUB_FILE
 
 # trust the private openBalena CA: registry (certs.d) and token realm api.<tld> (system store)
 if [ -s "$CA" ]; then
