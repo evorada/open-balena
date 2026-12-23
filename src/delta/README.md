@@ -58,7 +58,7 @@ delta forever on any other 5xx, so this server answers 5xx only as the 504 below
 | Delta is ready | 200 `{"name": "<delta image>"}` | Pulls the delta |
 | Build is queued or running | 504 | Asks again later |
 | Token missing or expired | 401 | Asks again; no regular pull |
-| Token cannot pull src or dest, bad signature, wrong audience | 403 | Regular pull |
+| Token cannot pull src or dest, bad signature, wrong audience, not yet valid | 403 | Regular pull |
 | Build failed within `FAILURE_TTL_SECONDS` (3600) | 400 | Regular pull |
 | Build ran past `BUILD_TIMEOUT_SECONDS` (1800) | 400 until the failure TTL expires | Regular pull |
 | Image not in this registry, or a v2 (rsync) request | 400 | Regular pull |
