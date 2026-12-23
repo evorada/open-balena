@@ -92,3 +92,41 @@ switch deltas off for every fleet at once, stop the service: `docker compose sto
 
 [`src/delta/scripts/security-check.sh`](../src/delta/scripts/security-check.sh) asks the service for
 deltas a device must not get and reports what it answers. Its header says how to run it.
+
+## Keeping the fork up to date
+
+Delta support lives in a fork of [balena-io/open-balena](https://github.com/balena-io/open-balena).
+These are all the files it adds or changes:
+
+| File | Change |
+| --- | --- |
+| `src/delta/` | new: the delta service |
+| `.github/workflows/delta-image.yml` | new: tests and image build |
+| `docs/delta-updates.md` | new: this page |
+| `docker-compose.yml` | added: service `delta`, volume `delta-engine-data` |
+| `src/haproxy/haproxy.cfg` | added: host `delta.` in both frontends, `delta-backend` |
+| `src/balena-tests/balena.sh` | added: `check_delta_update` and its call; `deploy_release` takes an argument |
+| `.github/renovate.json` | added: one manager and one rule for balena-engine |
+| `README.md` | changed: two lines in "Differences between openBalena and balenaCloud" |
+
+To take a new upstream release:
+
+```bash
+git remote add upstream https://github.com/balena-io/open-balena.git   # once
+git fetch upstream --tags
+git checkout master
+git rebase upstream/master        # or: git merge upstream/master
+node --test src/delta/lib.test.mjs
+```
+
+Conflicts can only come from the last five files in the table; each change there is a small added
+block. After the rebase, start the stack and run the delta check in `src/balena-tests/balena.sh`
+(or deploy two releases to a test fleet and look for `Delta applied successfully`).
+
+Two versions need a look when they move:
+
+- `BALENA_ENGINE_VERSION` in `src/delta/Dockerfile`. The service calls the engine's `/images/delta`
+  route. Newer engine branches name it differently, so a new engine version needs the delta check
+  before it is merged. Renovate opens the pull request but does not merge it.
+- The Supervisor on the devices. The answers it expects from the delta service are listed in
+  `src/delta/README.md`; they come from `src/lib/docker-utils.ts` in balena-supervisor.
