@@ -147,13 +147,14 @@ differences. First, openBalena is self-hosted, whereas balenaCloud is hosted by 
 therefore handles security, maintenance, scaling, and reliability of all the backend
 services. OpenBalena is also single user, whereas balenaCloud supports multiple users and
 organizations. OpenBalena also lacks some of the commercial features that define
-balenaCloud, such as the web-based dashboard and updates with binary container deltas.
+balenaCloud, such as the web-based dashboard. Updates with binary container deltas are
+available but off by default: see [Delta updates](docs/delta-updates.md).
 
 The following table contains the main differences between both:
 
 | openBalena                                                                                 | balenaCloud                                                                                                                                                                                               |
 | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Device updates using full Docker images                                                    | Device updates using [delta images](https://www.balena.io/docs/learn/deploy/delta/)                                                                                                                       |
+| Device updates using full Docker images, or [delta images](docs/delta-updates.md) per fleet | Device updates using [delta images](https://www.balena.io/docs/learn/deploy/delta/)                                                                                                                       |
 | Support for a single user                                                                  | Support for [multiple users](https://www.balena.io/docs/learn/manage/account/#application-members)                                                                                                        |
 | Self-hosted deployment and scaling                                                         | balena-managed scaling and deployment                                                                                                                                                                     |
 | Community support via [forums][forums]                                                     | Private support on [paid plans](https://www.balena.io/pricing/)                                                                                                                                           |
