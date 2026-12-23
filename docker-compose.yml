@@ -148,6 +148,8 @@ services:
     healthcheck:
       <<: *default-healthcheck
       test: curl --silent --fail localhost:8080/ping
+      # the entrypoint waits up to CONFIG_WAIT_SECONDS (300) for the token and the certificates
+      start_period: 300s
 
   # https://github.com/balena-io/open-balena-vpn
   vpn:
