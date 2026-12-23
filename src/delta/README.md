@@ -31,6 +31,8 @@ In openBalena's docker compose the service needs no settings of its own. It take
 | `CONFIG_WAIT_SECONDS` | `300` | |
 | `PORT` | `8080` | |
 | `MIN_FREE_GB` | `2` | free space a build needs in `/var/lib/balena-engine` (give it a volume) |
+| `MAX_QUEUE` | `50` | builds waiting behind the running one |
+| `MAX_BUILDS_PER_HOUR` | `60` | new builds one device may start |
 
 Other services write the env file and the certificates some time after the stack starts. The
 entrypoint waits up to `CONFIG_WAIT_SECONDS` for the builder token, the API certificate and (when the
@@ -41,6 +43,10 @@ Disk use: every build removes the images it pulled and the delta it made, then p
 layers. The entrypoint prunes everything at startup. A build that would start with less than
 `MIN_FREE_GB` free in `/var/lib/balena-engine` fails at once, so devices get 400 and do a regular pull (the
 failure is remembered for `FAILURE_TTL_SECONDS`).
+
+Limits: with `MAX_QUEUE` builds waiting, or after one device (the token's `sub`) has started
+`MAX_BUILDS_PER_HOUR` builds in the last hour, a request for a delta that is not built yet gets 400 and
+the device does a regular pull. Deltas that exist or are being built are still answered.
 
 The server listens on plain HTTP on `PORT` (8080). `GET /ping` answers 200 while balena-engine
 responds, and 503 otherwise. Kubernetes deployments set `BALENA_TLD`, `REGISTRY_HOST`,

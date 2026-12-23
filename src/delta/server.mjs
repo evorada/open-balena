@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { answer, createJobs, decide, isSupervisor, parseRef, respond } from './lib.mjs';
+import { answer, createJobs, createLimiter, decide, isSupervisor, parseRef, respond } from './lib.mjs';
 
 const env = (name, fallback) => {
   const v = process.env[name] ?? fallback;
@@ -26,16 +26,22 @@ const REGISTRY = env('REGISTRY_HOST', `registry2.${TLD}`);
 const BUILDER_TOKEN = env('TOKEN_AUTH_BUILDER_TOKEN');
 const PUBKEY_FILE = env('TOKEN_AUTH_PUB_FILE', `/certs/private/api.${TLD}.pem`);
 const ENGINE_SOCKET = env('ENGINE_SOCKET', '/var/run/balena-engine.sock');
-const PORT = Number(env('PORT', '8080'));
-const BUILD_TIMEOUT_MS = Number(env('BUILD_TIMEOUT_SECONDS', '1800')) * 1000;
-const FAILURE_TTL_MS = Number(env('FAILURE_TTL_SECONDS', '3600')) * 1000;
+/** A number setting. NaN would quietly switch a limit off, or fail every build: stop at startup. */
+const num = (name, fallback) => {
+  const n = Number(env(name, fallback));
+  if (Number.isNaN(n)) {
+    console.error(`delta: ${name} must be a number`);
+    process.exit(1);
+  }
+  return n;
+};
+const PORT = num('PORT', '8080');
+const BUILD_TIMEOUT_MS = num('BUILD_TIMEOUT_SECONDS', '1800') * 1000;
+const FAILURE_TTL_MS = num('FAILURE_TTL_SECONDS', '3600') * 1000;
+const MAX_QUEUE = num('MAX_QUEUE', '50');
+const MAX_BUILDS_PER_HOUR = num('MAX_BUILDS_PER_HOUR', '60'); // new builds per device
 const ENGINE_DATA = '/var/lib/balena-engine'; // the --data-root in entrypoint.sh
-const MIN_FREE_BYTES = Number(env('MIN_FREE_GB', '2')) * 2 ** 30;
-if (Number.isNaN(MIN_FREE_BYTES)) {
-  // NaN would switch the free-space check off without a word
-  console.error('delta: MIN_FREE_GB must be a number');
-  process.exit(1);
-}
+const MIN_FREE_BYTES = num('MIN_FREE_GB', '2') * 2 ** 30;
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const registryAuth = Buffer.from(
@@ -139,7 +145,14 @@ const runBuild = async ({ src, dest, ref }, signal) => {
   }
 };
 
-const jobs = createJobs({ run: runBuild, buildTimeoutMs: BUILD_TIMEOUT_MS, failureTtlMs: FAILURE_TTL_MS, log });
+const jobs = createJobs({
+  run: runBuild,
+  buildTimeoutMs: BUILD_TIMEOUT_MS,
+  failureTtlMs: FAILURE_TTL_MS,
+  maxQueue: MAX_QUEUE,
+  log,
+});
+const limiter = createLimiter({ max: MAX_BUILDS_PER_HOUR, windowMs: 3600_000 });
 
 // ---- HTTP ----
 
@@ -185,6 +198,7 @@ const server = http.createServer(async (req, res) => {
           registry: REGISTRY,
           publicKey: readPublicKey,
           jobs,
+          limiter,
           exists: existsInRegistry,
         }),
       log,
