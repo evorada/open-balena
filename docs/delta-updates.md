@@ -84,8 +84,6 @@ switch deltas off for every fleet at once, stop the service: `docker compose sto
   `FROM alpine:3.20@sha256:…`.
 - Deltas are never deleted from the registry. They share most storage with the images, so each one
   costs about its download size.
-- For a few seconds after the service stops, devices get an error and retry before they fall back
-  to a regular pull.
 - Tested with one device type (generic-amd64) and single-container releases.
 
 ## Check the access rules
