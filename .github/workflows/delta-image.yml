@@ -5,7 +5,6 @@ name: Delta image
 on:
   push:
     branches: [master]
-    tags: ["v*"]
     paths:
       - src/delta/**
       - .github/workflows/delta-image.yml
@@ -21,7 +20,7 @@ permissions:
 
 concurrency:
   group: delta-image-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }} # every commit on master gets its image
 
 jobs:
   test:
@@ -44,11 +43,8 @@ jobs:
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/open-balena-delta"
           tags="${image}:sha-${GITHUB_SHA::12}"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            tags+=",${image}:${GITHUB_REF_NAME#v}"
-          elif [[ "${GITHUB_REF}" == refs/heads/master ]]; then
-            tags+=",${image}:$(tr -d '[:space:]' <VERSION),${image}:master"
-          fi
+          # no version tag: VERSION only changes with upstream, so it would name a different image after each merge
+          if [[ "${GITHUB_REF}" == refs/heads/master ]]; then tags+=",${image}:master"; fi
           echo "image=${image}" >>"${GITHUB_OUTPUT}"
           echo "tags=${tags}" >>"${GITHUB_OUTPUT}"
           echo "push=${{ github.event_name != 'pull_request' }}" >>"${GITHUB_OUTPUT}"
