@@ -225,7 +225,8 @@ function deploy_release() {
     tmpbuild="$(mktemp -d)"
     pushd "${tmpbuild}"
 
-    echo 'FROM hello-world' >Dockerfile
+    # optional extra Dockerfile lines make a release that differs from the previous one
+    printf 'FROM hello-world\n%s\n' "${1:-}" >Dockerfile
 
     while ! balena deploy \
       --ca "${DOCKER_CERT_PATH}/ca.pem" \
@@ -317,7 +318,53 @@ function upload_release_asset() {
     fi
 }
 
+# image reference (<registry>/<repo>@<digest>) of the single image of a release
+function get_release_image() {
+    curl "${curl_opts[@]}" \
+      --header "Authorization: Bearer $(cat <~/.balena/token)" \
+      "https://api.${DNS_TLD}/v7/release?\$filter=commit%20eq%20%27${1}%27&\$expand=release_image(\$expand=image(\$select=is_stored_at__image_location,content_hash))" \
+      | jq -re '.d[0].release_image[0].image[0] | .is_stored_at__image_location + "@" + .content_hash'
+}
+
+# Enable deltas on the fleet, deploy one more release and check the device got it with a delta
+# available. The device journal ("Delta applied successfully") cannot be read from here, so the proof
+# is: the device runs the new release and the delta service serves the delta for exactly this pair of
+# images to the device's own registry token. Fails when the delta service is missing (404).
+function check_delta_update() {
+    local src dest repos token name
+
+    with_backoff balena env set BALENA_SUPERVISOR_DELTA 1 --fleet "${TEST_FLEET}"
+    with_backoff balena env set BALENA_SUPERVISOR_DELTA_VERSION 3 --fleet "${TEST_FLEET}"
+
+    src="$(get_release_image "$(get_release_commit)")"
+    deploy_release "$(printf '# %s\nCOPY Dockerfile /delta-test' "$(date +%s)")"
+    dest="$(get_release_image "$(get_release_commit)")"
+    check_running_release
+
+    repos="$(printf '%s\n%s\n' "${src}" "${dest}" | sed -e 's|^[^/]*/||' -e 's|@.*||' -e 's|^|scope=repository:|' -e 's|$|:pull|' | paste -sd '&' -)"
+    token="$(curl "${curl_opts[@]}" \
+      --user "d_$(jq -r .uuid /balena/config.json):$(jq -r .deviceApiKey /balena/config.json)" \
+      "https://api.${DNS_TLD}/auth/v1/token?service=${REGISTRY2_HOST}&${repos}" | jq -re .token)"
+
+    # --fail: 404 (no delta service) and 4xx (refused) end the test; 504 (still building) is retried
+    name="$(curl "${curl_opts[@]}" --get "https://delta.${DNS_TLD}/api/v3/delta" \
+      --user-agent 'Supervisor/0.0.0' \
+      --header "Authorization: Bearer ${token}" \
+      --data-urlencode "src=${src}" \
+      --data-urlencode "dest=${dest}" | jq -re .name)"
+
+    if ! [[ $name =~ :delta-[0-9a-f]+$ ]]; then
+        echo "no delta for ${src} -> ${dest}" 1>&2
+        return 1
+    fi
+    echo "delta update OK: ${name}"
+}
+
 # --- main
+# Local run (no balenaCloud): set PRODUCTION_MODE=false in .env, then
+#   docker compose up -d && docker compose logs -f sut
+# sut registers a virtual device, dut boots it in QEMU (slow without /dev/kvm), and this script exits 0
+# after the checks below.
 if [[ "${PRODUCTION_MODE:-}" =~ true ]]; then
     exit
 fi
@@ -374,3 +421,4 @@ remove_update_lock
 
 wait_for_device  # spin here until test-device comes online
 check_running_release  # .. and ensure the device is running our release
+check_delta_update  # .. then update once more, with deltas enabled
