@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { answer, createJobs, createLimiter, decide, isSupervisor, parseRef, respond } from './lib.mjs';
+import { answer, createJobs, createLimiter, decide, isSupervisor, parseRef, prometheus, respond } from './lib.mjs';
 
 const env = (name, fallback) => {
   const v = process.env[name] ?? fallback;
@@ -128,6 +128,8 @@ const runBuild = async ({ src, dest, ref }, signal) => {
     log(`build ${ref}: push`);
     const name = ref.slice(0, ref.length - tag.length - 1);
     await engine('POST', `/images/${q(name)}/push?tag=${q(tag)}`, { auth: true, stream: true, signal });
+    const image = await engine('GET', `/images/${q(ref)}/json`).catch(() => null);
+    return { bytes: image ? JSON.parse(image.body).Size : undefined };
   } finally {
     // no local cache: the next delta pulls again (fast, same cluster), disk stays bounded
     await Promise.all([removeImage(ref), removeImage(src), removeImage(dest)]);
@@ -136,12 +138,45 @@ const runBuild = async ({ src, dest, ref }, signal) => {
   }
 };
 
+// ---- metrics ----
+
+const counts = { builds: 0, failures: 0, seconds: 0, bytes: 0, requests: new Map() };
+const freeBytes = () => {
+  const { bavail, bsize } = fs.statfsSync(ENGINE_DATA);
+  return bavail * bsize;
+};
+/** one JSON line per request and per build, for log pipelines */
+const event = (o) => console.log(JSON.stringify({ time: new Date().toISOString(), ...o }));
+const onBuild = ({ ok, seconds, bytes, src, dest, ref, error }) => {
+  counts.builds++;
+  if (!ok) counts.failures++;
+  counts.seconds += seconds;
+  counts.bytes += bytes ?? 0;
+  event({ event: 'build', result: ok ? 'ok' : 'failed', src, dest, delta: ref, seconds, bytes, error });
+};
+const metrics = () =>
+  prometheus({
+    delta_builds_total: { help: 'Delta builds finished, failed ones included.', type: 'counter', value: counts.builds },
+    delta_build_failures_total: { help: 'Delta builds that failed or timed out.', type: 'counter', value: counts.failures },
+    delta_build_seconds_total: { help: 'Time spent in delta builds.', type: 'counter', value: counts.seconds },
+    delta_built_bytes_total: { help: 'Size of the delta images built.', type: 'counter', value: counts.bytes },
+    delta_queue_length: { help: 'Builds waiting behind the running one.', type: 'gauge', value: jobs.waiting() },
+    delta_engine_free_bytes: { help: 'Free space in the engine data directory.', type: 'gauge', value: freeBytes() },
+    delta_min_free_bytes: { help: 'Builds are refused below this free space (MIN_FREE_GB).', type: 'gauge', value: MIN_FREE_BYTES },
+    delta_requests_total: {
+      help: 'Delta requests by HTTP status and state.',
+      type: 'counter',
+      values: [...counts.requests].map(([k, v]) => [k, v]),
+    },
+  });
+
 const jobs = createJobs({
   run: runBuild,
   buildTimeoutMs: BUILD_TIMEOUT_MS,
   failureTtlMs: FAILURE_TTL_MS,
   maxQueue: MAX_QUEUE,
   log,
+  onBuild,
 });
 const limiter = createLimiter({ max: MAX_BUILDS_PER_HOUR, windowMs: 3600_000 });
 
@@ -168,6 +203,12 @@ const server = http.createServer(async (req, res) => {
       (e) => send(res, 503, { message: `engine: ${e.message}` }),
     );
   }
+  // for a scraper on the internal network only: haproxy adds X-Forwarded-For to what it passes on
+  if (url.pathname === '/metrics' && !req.headers['x-forwarded-for']) {
+    res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4' });
+    return res.end(metrics());
+  }
+  const started = Date.now();
   const supervisor = isSupervisor(req.headers['user-agent']);
   const client = supervisor ? 'supervisor' : req.headers['user-agent'];
   try {
@@ -195,6 +236,9 @@ const server = http.createServer(async (req, res) => {
       log,
     );
     log(`${a.status} ${a.state}${a.why ? ` (${a.why})` : ''} ${client} ${src} -> ${dest}`);
+    const key = `status="${a.status}",state="${a.state}"`;
+    counts.requests.set(key, (counts.requests.get(key) ?? 0) + 1);
+    event({ event: 'request', status: a.status, result: a.state, why: a.why, src, dest, client, seconds: (Date.now() - started) / 1000 });
     send(res, a.status, a.body);
   } catch (e) {
     // last resort (respond() already maps errors): never 5xx, the Supervisor would retry forever

@@ -1,0 +1,27 @@
+# Prometheus alert rules for the delta service (scrape delta:8080/metrics on the internal network).
+# Thresholds are starting points: set them for your fleet.
+groups:
+  - name: openbalena-delta
+    rules:
+      - alert: DeltaLowDisk
+        # below twice MIN_FREE_GB; under MIN_FREE_GB builds are refused and devices do regular pulls
+        expr: delta_engine_free_bytes < 2 * delta_min_free_bytes
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Delta service is running out of disk for builds
+      - alert: DeltaBuildFailures
+        expr: increase(delta_build_failures_total[1h]) > 3 and increase(delta_build_failures_total[1h]) > 0.2 * increase(delta_builds_total[1h])
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than a fifth of delta builds failed in the last hour
+      - alert: DeltaDown
+        expr: up{job="delta"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Delta service is down; devices do regular pulls

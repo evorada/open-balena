@@ -91,7 +91,7 @@ export const answer = (supervisor, state, name) => {
  * stop when `signal` aborts. A build that throws, or runs past buildTimeoutMs, is 'failed' for
  * failureTtlMs, then it may be queued again. At most maxQueue builds wait behind the running one.
  */
-export const createJobs = ({ run, buildTimeoutMs, failureTtlMs, maxQueue = Infinity, log = () => {}, now = Date.now }) => {
+export const createJobs = ({ run, buildTimeoutMs, failureTtlMs, maxQueue = Infinity, log = () => {}, onBuild = () => {}, now = Date.now }) => {
   /** ref -> {state: 'building'|'failed', at, error} (ready deltas are looked up in the registry) */
   const jobs = new Map();
   const queue = [];
@@ -110,13 +110,15 @@ export const createJobs = ({ run, buildTimeoutMs, failureTtlMs, maxQueue = Infin
     });
     try {
       // the race ends the build at the timeout even if run() ignores the abort signal
-      await Promise.race([run(job, ac.signal), timeout]);
+      const result = await Promise.race([run(job, ac.signal), timeout]);
       jobs.delete(job.ref);
       log(`build ${job.ref}: done in ${Math.round((now() - started) / 1000)}s`);
+      onBuild({ ...job, ok: true, seconds: (now() - started) / 1000, ...result });
     } catch (e) {
       const error = ac.signal.aborted ? `timeout after ${buildTimeoutMs / 1000}s` : (e?.message ?? String(e));
       jobs.set(job.ref, { state: 'failed', at: now(), error });
       log(`build ${job.ref}: FAILED: ${error}`);
+      onBuild({ ...job, ok: false, seconds: (now() - started) / 1000, error });
     } finally {
       clearTimeout(timer);
     }
@@ -147,6 +149,7 @@ export const createJobs = ({ run, buildTimeoutMs, failureTtlMs, maxQueue = Infin
       return true;
     },
     full: () => queue.length >= maxQueue,
+    waiting: () => queue.length,
   };
 };
 
@@ -207,3 +210,12 @@ export const respond = async (supervisor, decideFn, log = () => {}) => {
   }
   return { ...answer(supervisor, r.state, r.ref), state: r.state, why: r.why };
 };
+
+/** Prometheus text format for {name: {help, type, value | values: [[labels, value]]}}. */
+export const prometheus = (metrics) =>
+  Object.entries(metrics)
+    .map(([name, m]) => {
+      const lines = (m.values ?? [['', m.value]]).map(([labels, v]) => `${name}${labels ? `{${labels}}` : ''} ${v}`);
+      return `# HELP ${name} ${m.help}\n# TYPE ${name} ${m.type}\n${lines.join('\n')}\n`;
+    })
+    .join('');
