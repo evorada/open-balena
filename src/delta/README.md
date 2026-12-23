@@ -21,8 +21,8 @@ In openBalena's docker compose the service needs no settings of its own. It take
 
 | Setting | Default | Source in compose |
 | --- | --- | --- |
-| `DNS_TLD` | required unless `BALENA_TLD` is set | `.env` |
-| `BALENA_TLD` | `DNS_TLD`, prefixed with `BALENA_DEVICE_UUID.` when that is set | |
+| `DNS_TLD` | required; `BALENA_TLD` is accepted as another name for it | `.env` |
+| `BALENA_DEVICE_UUID` | unset; when set (openBalena on balenaOS) it is put in front of the domain | |
 | `CONF` | `/balena/<tld>.env` | volume `resin-data:/balena` |
 | `TOKEN_AUTH_BUILDER_TOKEN` | key of the same name in `CONF` | |
 | `REGISTRY_HOST` | `REGISTRY2_HOST` in `CONF`, else `registry2.<tld>` | |
@@ -34,7 +34,8 @@ In openBalena's docker compose the service needs no settings of its own. It take
 | `MIN_FREE_GB` | `2` | |
 
 Other services write the env file and the certificates some time after the stack starts. The
-entrypoint waits up to `CONFIG_WAIT_SECONDS` for the builder token and the API certificate, then
+entrypoint waits up to `CONFIG_WAIT_SECONDS` for the builder token, the API certificate and (when the
+token comes from the env file) the CA bundle, then
 exits with a message naming what is missing.
 
 Disk use: every build removes the images it pulled and the delta it made, then prunes unattached
