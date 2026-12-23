@@ -64,9 +64,11 @@ export const isSupervisor = (userAgent) => /^Supervisor\//.test(userAgent ?? '')
  * Delta state for a checkToken reason. A missing or expired token is 'unauthorized' (401: the Supervisor
  * asks again with a fresh token). Every other reason is 'denied' (403: regular pull): a token that can
  * never work, such as a bad signature or no pull access, must not keep a device retrying forever.
+ * 'token not yet valid' is denied too: it means this server's clock is behind the api's, and a new
+ * token would be refused the same way.
  */
 export const tokenState = (reason) =>
-  reason == null ? null : /^(no token|token expired|token not yet valid)$/.test(reason) ? 'unauthorized' : 'denied';
+  reason == null ? null : /^(no token|token expired)$/.test(reason) ? 'unauthorized' : 'denied';
 
 /**
  * HTTP answer for a delta state: {status, body}.
@@ -137,6 +139,8 @@ export const createJobs = ({ run, buildTimeoutMs, failureTtlMs, log = () => {}, 
       return null;
     },
     enqueue: (job) => {
+      // requests that arrive while decide() awaits the registry lookup all get here: build once
+      if (jobs.get(job.ref)?.state === 'building') return;
       jobs.set(job.ref, { state: 'building', at: now() });
       queue.push(job);
       log(`queued ${job.ref} (${job.src} -> ${job.dest}), ${queue.length} waiting`);
