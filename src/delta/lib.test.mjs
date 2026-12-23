@@ -80,8 +80,8 @@ test('checkToken checks the audience when one is given', () => {
 
 test('tokenState: only a missing or expired token is retried (401)', () => {
   assert.equal(tokenState(null), null);
-  for (const r of ['no token', 'token expired', 'token not yet valid']) assert.equal(tokenState(r), 'unauthorized');
-  for (const r of ['bad signature', 'malformed token', 'wrong audience', 'no pull access to v2/x', 'unsupported alg HS256'])
+  for (const r of ['no token', 'token expired']) assert.equal(tokenState(r), 'unauthorized');
+  for (const r of ['token not yet valid', 'bad signature', 'malformed token', 'wrong audience', 'no pull access to v2/x', 'unsupported alg HS256'])
     assert.equal(tokenState(r), 'denied');
 });
 
@@ -130,6 +130,20 @@ test('contract: build queued or running -> 504, and only one build per delta', a
   assert.equal((await h.get(good())).status, 504);
   await tick();
   assert.deepEqual(h.started, [deltaRef(SRC, DEST)]);
+});
+
+test('contract: requests that arrive at the same time start one build', async () => {
+  const h = harness();
+  const answers = await Promise.all(Array.from({ length: 20 }, () => h.get(good())));
+  assert.deepEqual([...new Set(answers.map((a) => a.status))], [504]);
+  await tick();
+  assert.deepEqual(h.started, [deltaRef(SRC, DEST)]);
+});
+
+test('contract: token not yet valid (this server\'s clock is behind) -> 403, not an endless 401', async () => {
+  const h = harness();
+  assert.equal((await h.get(bearer({ exp: now + 14400, nbf: now + 120, access }))).status, 403);
+  assert.equal((await h.get(bearer({ exp: now + 14400, nbf: now + 30, access }))).status, 504);
 });
 
 test('contract: token missing or expired -> 401, no build', async () => {
