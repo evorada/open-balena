@@ -16,6 +16,8 @@ permissions:
 jobs:
   flowzone:
     name: Flowzone
+    # Flowzone needs balena's own secrets, so it only runs in the upstream repository.
+    if: github.repository_owner == 'balena-io'
     uses: product-os/flowzone/.github/workflows/flowzone.yml@master # flowzonify 0.4.0
     secrets: inherit
     with:
