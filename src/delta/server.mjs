@@ -29,6 +29,13 @@ const ENGINE_SOCKET = env('ENGINE_SOCKET', '/var/run/balena-engine.sock');
 const PORT = Number(env('PORT', '8080'));
 const BUILD_TIMEOUT_MS = Number(env('BUILD_TIMEOUT_SECONDS', '1800')) * 1000;
 const FAILURE_TTL_MS = Number(env('FAILURE_TTL_SECONDS', '3600')) * 1000;
+const ENGINE_DATA = '/var/lib/balena-engine'; // the --data-root in entrypoint.sh
+const MIN_FREE_BYTES = Number(env('MIN_FREE_GB', '2')) * 2 ** 30;
+if (Number.isNaN(MIN_FREE_BYTES)) {
+  // NaN would switch the free-space check off without a word
+  console.error('delta: MIN_FREE_GB must be a number');
+  process.exit(1);
+}
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const registryAuth = Buffer.from(
@@ -109,6 +116,11 @@ const existsInRegistry = (ref) =>
 /** One build: pull both images, create the delta, push it. Local images are always removed. */
 const runBuild = async ({ src, dest, ref }, signal) => {
   const { tag } = parseRef(ref);
+  // a build on a nearly full disk would fail half way: fail now, the device gets 400 and pulls normally
+  const { bavail, bsize } = fs.statfsSync(ENGINE_DATA);
+  if (bavail * bsize < MIN_FREE_BYTES) {
+    throw new Error(`low disk: ${(bavail * bsize / 2 ** 30).toFixed(1)} GB free in ${ENGINE_DATA}, MIN_FREE_GB=${MIN_FREE_BYTES / 2 ** 30}`);
+  }
   try {
     log(`build ${ref}: pull ${src}`);
     await pull(src, signal);
@@ -122,6 +134,8 @@ const runBuild = async ({ src, dest, ref }, signal) => {
   } finally {
     // no local cache: the next delta pulls again (fast, same cluster), disk stays bounded
     await Promise.all([removeImage(ref), removeImage(src), removeImage(dest)]);
+    // layers of an interrupted pull are not attached to any image: prune them too
+    await engine('POST', `/images/prune?filters=${q('{"dangling":{"false":true}}')}`).catch(() => {});
   }
 };
 

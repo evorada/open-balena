@@ -48,6 +48,8 @@ if [ -s "$CA" ]; then
   update-ca-certificates >/dev/null 2>&1 || true
 fi
 
+# a container stopped and started again keeps /var/run: the old pid file would block the engine
+rm -f /var/run/balena-engine.pid
 balena-engine-daemon \
   --host "unix://${ENGINE_SOCKET:-/var/run/balena-engine.sock}" \
   --data-root /var/lib/balena-engine \
@@ -64,6 +66,10 @@ until balena-engine --host "unix://${ENGINE_SOCKET:-/var/run/balena-engine.sock}
   kill -0 $engine 2>/dev/null || { echo "balena-engine exited" >&2; exit 1; }
   sleep 1
 done
+
+# leftovers of a build that was killed (restart, OOM): this engine holds nothing worth keeping
+balena-engine --host "unix://${ENGINE_SOCKET:-/var/run/balena-engine.sock}" system prune --all --force >/dev/null 2>&1 ||
+  echo "delta: prune at startup failed" >&2
 
 node /app/server.mjs &
 server=$!
