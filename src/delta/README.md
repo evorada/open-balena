@@ -30,8 +30,7 @@ In openBalena's docker compose the service needs no settings of its own. It take
 | `CA_BUNDLE` | `/certs/ca-bundle.pem` | volume `certs-data:/certs` |
 | `CONFIG_WAIT_SECONDS` | `300` | |
 | `PORT` | `8080` | |
-| `ENGINE_DATA` | `/var/lib/balena-engine` | give it a volume |
-| `MIN_FREE_GB` | `2` | |
+| `MIN_FREE_GB` | `2` | free space a build needs in `/var/lib/balena-engine` (give it a volume) |
 | `MAX_QUEUE` | `50` | builds waiting behind the running one |
 | `MAX_BUILDS_PER_HOUR` | `60` | new builds one device may start |
 
@@ -42,7 +41,7 @@ exits with a message naming what is missing.
 
 Disk use: every build removes the images it pulled and the delta it made, then prunes unattached
 layers. The entrypoint prunes everything at startup. A build that would start with less than
-`MIN_FREE_GB` free in `ENGINE_DATA` fails at once, so devices get 400 and do a regular pull (the
+`MIN_FREE_GB` free in `/var/lib/balena-engine` fails at once, so devices get 400 and do a regular pull (the
 failure is remembered for `FAILURE_TTL_SECONDS`).
 
 Limits: with `MAX_QUEUE` builds waiting, or after one device (the token's `sub`) has started

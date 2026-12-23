@@ -31,8 +31,13 @@ const BUILD_TIMEOUT_MS = Number(env('BUILD_TIMEOUT_SECONDS', '1800')) * 1000;
 const FAILURE_TTL_MS = Number(env('FAILURE_TTL_SECONDS', '3600')) * 1000;
 const MAX_QUEUE = Number(env('MAX_QUEUE', '50'));
 const MAX_BUILDS_PER_HOUR = Number(env('MAX_BUILDS_PER_HOUR', '60')); // new builds per device
-const ENGINE_DATA = env('ENGINE_DATA', '/var/lib/balena-engine');
+const ENGINE_DATA = '/var/lib/balena-engine'; // the --data-root in entrypoint.sh
 const MIN_FREE_BYTES = Number(env('MIN_FREE_GB', '2')) * 2 ** 30;
+if (Number.isNaN(MIN_FREE_BYTES)) {
+  // NaN would switch the free-space check off without a word
+  console.error('delta: MIN_FREE_GB must be a number');
+  process.exit(1);
+}
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const registryAuth = Buffer.from(
