@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { test } from 'node:test';
 import {
-  answer, checkToken, createJobs, decide, deltaRef, isSupervisor, parseRef, respond, tokenState,
+  answer, checkToken, createJobs,
+  createLimiter, decide, deltaRef, isSupervisor, parseRef, respond, tokenState,
 } from './lib.mjs';
 
 const D = 'sha256:' + 'a'.repeat(64);
@@ -95,18 +96,20 @@ const good = () => bearer({ exp: now + 60, access });
 const tick = () => new Promise((r) => setImmediate(r));
 
 /** A server-like harness: real decide/respond/createJobs, fake engine (run) and registry (exists). */
-const harness = ({ run = () => new Promise(() => {}), inRegistry = false, buildTimeoutMs = 60_000, failureTtlMs = 60_000 } = {}) => {
+const harness = ({ run = () => new Promise(() => {}), inRegistry = false, buildTimeoutMs = 60_000, failureTtlMs = 60_000, maxQueue, maxPerHour } = {}) => {
   const h = { clock: now * 1000, started: [], inRegistry };
   const jobs = createJobs({
     run: (job, signal) => (h.started.push(job.ref), run(job, signal, h)),
     buildTimeoutMs,
     failureTtlMs,
+    maxQueue,
     now: () => h.clock,
   });
+  const limiter = maxPerHour && createLimiter({ max: maxPerHour, windowMs: 3600_000, now: () => h.clock });
   h.get = (authorization, { src = SRC, dest = DEST, userAgent = SUP, exists } = {}) =>
     respond(isSupervisor(userAgent), () =>
       decide({
-        src, dest, authorization, registry: R, publicKey: () => publicKey, jobs, now: h.clock / 1000,
+        src, dest, authorization, registry: R, publicKey: () => publicKey, jobs, limiter, now: h.clock / 1000,
         exists: exists ?? (async () => h.inRegistry),
       }),
     );
@@ -227,4 +230,29 @@ test('contract: other clients (host OS updater) always get 200, empty name when 
   assert.deepEqual((await h.get(undefined, curl)).body, { name: '' });
   assert.deepEqual((await h.get(good(), curl)).body, { name: '' });
   assert.equal((await h.get(good(), curl)).status, 200);
+});
+
+const pair = (i) => ({ dest: `${R}/v2/dst:t${i}` });
+
+test('limits: the queue stops at maxQueue, further pairs get 400 and are not remembered', async () => {
+  const h = harness({ maxQueue: 2 });
+  // 1 running + 2 waiting
+  for (let i = 0; i < 3; i++) {
+    assert.equal((await h.get(good(), pair(i))).status, 504);
+    await tick();
+  }
+  for (let i = 3; i < 20; i++) assert.equal((await h.get(good(), pair(i))).status, 400);
+  assert.equal((await h.get(good(), pair(0))).status, 504); // known builds are still answered
+  assert.equal(h.started.length, 1);
+  assert.equal((await h.get(good(), { ...pair(3), userAgent: 'curl' })).status, 200);
+});
+
+test('limits: one token subject starts at most maxPerHour builds, then 400 until the hour has passed', async () => {
+  const h = harness({ run: async () => {}, maxPerHour: 3 });
+  const device = (sub) => bearer({ sub, aud: R, exp: now + 86400, access });
+  for (let i = 0; i < 3; i++) assert.equal((await h.get(device('d_one'), pair(i))).status, 504);
+  assert.equal((await h.get(device('d_one'), pair(3))).status, 400);
+  assert.equal((await h.get(device('d_two'), pair(3))).status, 504); // another device is not affected
+  h.clock += 3600_000;
+  assert.equal((await h.get(device('d_one'), pair(4))).status, 504);
 });

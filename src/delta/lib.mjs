@@ -89,9 +89,9 @@ export const answer = (supervisor, state, name) => {
 /**
  * Build queue: one build at a time. `run(job, signal)` does the work for job {src, dest, ref}; it must
  * stop when `signal` aborts. A build that throws, or runs past buildTimeoutMs, is 'failed' for
- * failureTtlMs, then it may be queued again.
+ * failureTtlMs, then it may be queued again. At most maxQueue builds wait behind the running one.
  */
-export const createJobs = ({ run, buildTimeoutMs, failureTtlMs, log = () => {}, now = Date.now }) => {
+export const createJobs = ({ run, buildTimeoutMs, failureTtlMs, maxQueue = Infinity, log = () => {}, now = Date.now }) => {
   /** ref -> {state: 'building'|'failed', at, error} (ready deltas are looked up in the registry) */
   const jobs = new Map();
   const queue = [];
@@ -106,6 +106,7 @@ export const createJobs = ({ run, buildTimeoutMs, failureTtlMs, log = () => {}, 
         ac.abort();
         reject(new Error(`timeout after ${buildTimeoutMs / 1000}s`));
       }, buildTimeoutMs);
+      timer.unref?.(); // the HTTP server keeps the process alive, not a waiting build
     });
     try {
       // the race ends the build at the timeout even if run() ignores the abort signal
@@ -136,21 +137,44 @@ export const createJobs = ({ run, buildTimeoutMs, failureTtlMs, log = () => {}, 
       if (job?.state === 'failed' && now() - job.at < failureTtlMs) return { state: 'failed', error: job.error };
       return null;
     },
+    /** false when the queue is full: the job is not queued */
     enqueue: (job) => {
+      if (queue.length >= maxQueue) return false;
       jobs.set(job.ref, { state: 'building', at: now() });
       queue.push(job);
       log(`queued ${job.ref} (${job.src} -> ${job.dest}), ${queue.length} waiting`);
       runQueue();
+      return true;
     },
+    full: () => queue.length >= maxQueue,
   };
 };
 
 /**
+ * Sliding window limit: allow(key) is true for the first `max` calls per key within windowMs.
+ * Used per token subject (the device), so one device cannot fill the queue with builds.
+ */
+export const createLimiter = ({ max, windowMs, now = Date.now }) => {
+  const hits = new Map();
+  return (key) => {
+    const recent = (hits.get(key) ?? []).filter((t) => now() - t < windowMs);
+    const ok = recent.length < max;
+    if (ok) recent.push(now());
+    hits.set(key, recent);
+    return ok;
+  };
+};
+
+/** `sub` of a token that checkToken accepted (the api sets "d_<device uuid>"); the token itself if absent. */
+const subject = (token) => JSON.parse(b64url(token.split('.')[1])).sub ?? token;
+
+/**
  * State of the delta src -> dest for one request: {state, ref?, why?}. Starts a build when the delta
- * is neither in the registry nor being built. `publicKey()` returns the api's token-auth key,
+ * is neither in the registry nor being built, unless the queue is full or `limiter(subject)` refuses
+ * (both 'invalid': the Supervisor does a regular pull). `publicKey()` returns the api's token-auth key,
  * `exists(ref)` resolves whether the delta image is in the registry.
  */
-export const decide = async ({ src, dest, authorization, registry, publicKey, jobs, exists, now }) => {
+export const decide = async ({ src, dest, authorization, registry, publicKey, jobs, exists, now, limiter }) => {
   const s = parseRef(src);
   const d = parseRef(dest);
   if (!s || !d || s.registry !== registry || d.registry !== registry) return { state: 'invalid', why: 'not our registry' };
@@ -162,7 +186,10 @@ export const decide = async ({ src, dest, authorization, registry, publicKey, jo
   const job = jobs.state(ref);
   if (job) return { state: job.state, ref, why: job.error };
   if (await exists(ref)) return { state: 'ready', ref };
-  jobs.enqueue({ src, dest, ref });
+  // over a limit: 400 now (regular pull), nothing is remembered, a later request may be queued
+  if (jobs.full?.()) return { state: 'invalid', ref, why: 'build queue full' };
+  if (limiter && !limiter(subject(token))) return { state: 'invalid', ref, why: 'too many builds for this token' };
+  if (jobs.enqueue({ src, dest, ref }) === false) return { state: 'invalid', ref, why: 'build queue full' };
   return { state: 'building', ref };
 };
 
