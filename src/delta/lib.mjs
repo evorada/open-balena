@@ -64,9 +64,11 @@ export const isSupervisor = (userAgent) => /^Supervisor\//.test(userAgent ?? '')
  * Delta state for a checkToken reason. A missing or expired token is 'unauthorized' (401: the Supervisor
  * asks again with a fresh token). Every other reason is 'denied' (403: regular pull): a token that can
  * never work, such as a bad signature or no pull access, must not keep a device retrying forever.
+ * 'token not yet valid' is denied too: it means this server's clock is behind the api's, and a new
+ * token would be refused the same way.
  */
 export const tokenState = (reason) =>
-  reason == null ? null : /^(no token|token expired|token not yet valid)$/.test(reason) ? 'unauthorized' : 'denied';
+  reason == null ? null : /^(no token|token expired)$/.test(reason) ? 'unauthorized' : 'denied';
 
 /**
  * HTTP answer for a delta state: {status, body}.
@@ -139,6 +141,8 @@ export const createJobs = ({ run, buildTimeoutMs, failureTtlMs, maxQueue = Infin
     },
     /** false when the queue is full: the job is not queued */
     enqueue: (job) => {
+      // requests that arrive while decide() awaits the registry lookup all get here: build once
+      if (jobs.get(job.ref)?.state === 'building') return true;
       if (queue.length >= maxQueue) return false;
       jobs.set(job.ref, { state: 'building', at: now() });
       queue.push(job);
@@ -186,6 +190,8 @@ export const decide = async ({ src, dest, authorization, registry, publicKey, jo
   const job = jobs.state(ref);
   if (job) return { state: job.state, ref, why: job.error };
   if (await exists(ref)) return { state: 'ready', ref };
+  // queued meanwhile by a request that arrived at the same time: not counted against the limits
+  if (jobs.state(ref)?.state === 'building') return { state: 'building', ref };
   // over a limit: 400 now (regular pull), nothing is remembered, a later request may be queued
   if (jobs.full?.()) return { state: 'invalid', ref, why: 'build queue full' };
   if (limiter && !limiter(subject(token))) return { state: 'invalid', ref, why: 'too many builds for this token' };
