@@ -225,3 +225,29 @@ export const prometheus = (metrics) =>
       return `# HELP ${name} ${m.help}\n# TYPE ${name} ${m.type}\n${lines.join('\n')}\n`;
     })
     .join('');
+
+/**
+ * A registry token as the openBalena api signs them (ES256, 5 minutes). `key` is the api's token-auth
+ * private key and `kid` its key id; the registry trusts nothing else. Used by the cleanup only: the
+ * builder token the service pulls and pushes with is never granted `delete`.
+ */
+export const signToken = ({ key, kid, issuer, audience, access, now = Date.now() / 1000 }) => {
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const t = Math.floor(now);
+  const payload = { iss: issuer, aud: audience, sub: 'delta', nbf: t - 10, exp: t + 300, jti: crypto.randomUUID(), access };
+  const head = `${b64({ alg: 'ES256', typ: 'JWT', kid })}.${b64(payload)}`;
+  return `${head}.${crypto.sign('sha256', Buffer.from(head), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`;
+};
+
+/** The tags deltaRef makes. The cleanup reads no other tag. */
+export const DELTA_TAG = /^delta-[0-9a-f]{16}$/;
+
+/**
+ * True when the image tagged `tag` with image config `config` is a delta older than maxAgeMs.
+ * Release images never match: they have no delta-<hash> tag and no io.resin.delta.base label (the
+ * engine sets it on every delta). A config without a readable date is kept.
+ */
+export const staleDelta = (tag, config, maxAgeMs, now = Date.now()) =>
+  DELTA_TAG.test(tag) &&
+  config?.config?.Labels?.['io.resin.delta.base'] != null &&
+  now - Date.parse(config.created) > maxAgeMs;

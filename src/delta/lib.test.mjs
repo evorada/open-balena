@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { test } from 'node:test';
 import {
-  answer, checkToken, createJobs,
+  answer, checkToken, createJobs, signToken, staleDelta, DELTA_TAG,
   createLimiter, decide, deltaRef, isSupervisor, parseRef, prometheus, respond, tokenState,
 } from './lib.mjs';
 
@@ -289,4 +289,37 @@ test('metrics: onBuild reports each build, prometheus() renders plain and labell
     prometheus({ a_total: { help: 'A.', type: 'counter', value: 2 }, b: { help: 'B.', type: 'gauge', values: [['x="1"', 3]] } }),
     '# HELP a_total A.\n# TYPE a_total counter\na_total 2\n# HELP b B.\n# TYPE b gauge\nb{x="1"} 3\n',
   );
+});
+
+// ---- cleanup of old deltas ----
+
+test('cleanup: signToken makes a token that checkToken accepts, for the repos it names only', () => {
+  const t = signToken({
+    key: privateKey, kid: 'k', issuer: 'api.ob.example', audience: R, now,
+    access: [{ type: 'repository', name: 'v2/src', actions: ['pull', 'delete'] }],
+  });
+  assert.equal(checkToken(t, publicKey, ['v2/src'], now, R), null);
+  assert.equal(checkToken(t, publicKey, ['v2/dst'], now, R), 'no pull access to v2/dst');
+  assert.equal(checkToken(t, publicKey, ['v2/src'], now + 301, R), 'token expired');
+  assert.equal(JSON.parse(Buffer.from(t.split('.')[0], 'base64url')).kid, 'k');
+});
+
+test('cleanup: only a delta older than the limit is stale; release images never are', () => {
+  const day = 86_400_000;
+  const at = Date.parse('2026-12-01T00:00:00Z');
+  const delta = { created: '2026-11-01T00:00:00.000000000Z', config: { Labels: { 'io.resin.delta.base': 'sha256:abc' } } };
+  const tag = 'delta-0123456789abcdef';
+  assert.equal(staleDelta(tag, delta, 30 * day - 1, at), true);
+  assert.equal(staleDelta(tag, delta, 30 * day, at), false); // exactly the limit: kept
+  assert.equal(staleDelta(tag, delta, 31 * day, at), false);
+  // not a delta: wrong tag, or no delta label (a release image someone tagged delta-...)
+  for (const other of ['latest', 'delta-test', 'delta-0123456789abcdeg', 'xdelta-0123456789abcdef'])
+    assert.equal(staleDelta(other, delta, 0, at), false, other);
+  assert.equal(staleDelta(tag, { created: delta.created, config: { Labels: null } }, 0, at), false);
+  assert.equal(staleDelta(tag, { created: delta.created }, 0, at), false);
+  // no readable date: kept
+  assert.equal(staleDelta(tag, { config: delta.config }, 0, at), false);
+  assert.equal(staleDelta(tag, null, 0, at), false);
+  // every tag deltaRef makes is one the cleanup looks at
+  assert.match(deltaRef(SRC, DEST).split(':').pop(), DELTA_TAG);
 });

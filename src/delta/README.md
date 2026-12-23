@@ -33,6 +33,9 @@ In openBalena's docker compose the service needs no settings of its own. It take
 | `MIN_FREE_GB` | `2` | free space a build needs in `/var/lib/balena-engine` (give it a volume) |
 | `MAX_QUEUE` | `50` | builds waiting behind the running one |
 | `MAX_BUILDS_PER_HOUR` | `60` | new builds one device may start |
+| `DELTA_MAX_AGE_DAYS` | `30` | older deltas are deleted from the registry; `0` keeps them all |
+| `TOKEN_AUTH_KEY_FILE` | `/certs/private/api.<tld>.key` | the API's token key, to sign the token that deletes; cleanup is off without it |
+| `TOKEN_AUTH_KID_FILE` | `/certs/private/api.<tld>.kid` | its key id |
 
 Other services write the env file and the certificates some time after the stack starts. The
 entrypoint waits up to `CONFIG_WAIT_SECONDS` for the builder token, the API certificate and (when the
@@ -47,6 +50,11 @@ failure is remembered for `FAILURE_TTL_SECONDS`).
 Limits: with `MAX_QUEUE` builds waiting, or after one device (the token's `sub`) has started
 `MAX_BUILDS_PER_HOUR` builds in the last hour, a request for a delta that is not built yet gets 400 and
 the device does a regular pull. Deltas that exist or are being built are still answered.
+
+Cleanup: once a day, and one minute after start, deltas older than `DELTA_MAX_AGE_DAYS` that no device
+was given since the last run are deleted from the registry (tag `delta-<hash>` and the engine's delta
+label, nothing else). The registry frees the storage when its garbage collection runs; see
+`docs/delta-updates.md`.
 
 Monitoring: `GET /metrics` on port 8080 gives Prometheus metrics (builds, failures, build seconds,
 queue length, free disk, requests by status). It answers on the internal network only: a request that
@@ -82,6 +90,8 @@ Clients whose User-Agent does not start with `Supervisor/` (the host OS updater)
 
 Newest first. List every change to the imported files here.
 
+- `lib.mjs`, `server.mjs`, `entrypoint.sh`: daily cleanup of deltas older than `DELTA_MAX_AGE_DAYS`,
+  with a registry token the service signs itself (T4.1).
 - `lib.mjs`, `server.mjs`: a missing or expired token answers 401, not 403; the token's audience
   must be the registry; the request decision (`decide`), the build queue (`createJobs`) and the
   error wrapper (`respond`) moved into `lib.mjs` so tests cover them; a build that ignores its

@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { answer, createJobs, createLimiter, decide, isSupervisor, parseRef, prometheus, respond } from './lib.mjs';
+import { answer, createJobs, createLimiter, decide, isSupervisor, parseRef, prometheus, respond, signToken, staleDelta, DELTA_TAG } from './lib.mjs';
 
 const env = (name, fallback) => {
   const v = process.env[name] ?? fallback;
@@ -42,6 +42,13 @@ const MAX_QUEUE = num('MAX_QUEUE', '50');
 const MAX_BUILDS_PER_HOUR = num('MAX_BUILDS_PER_HOUR', '60'); // new builds per device
 const ENGINE_DATA = '/var/lib/balena-engine'; // the --data-root in entrypoint.sh
 const MIN_FREE_BYTES = num('MIN_FREE_GB', '2') * 2 ** 30;
+const MAX_AGE_MS = num('DELTA_MAX_AGE_DAYS', '30') * 86_400_000; // 0: old deltas are never deleted
+// the api's token-auth private key and key id, next to its certificate
+const KEY_FILE = env('TOKEN_AUTH_KEY_FILE', PUBKEY_FILE.replace(/\.pem$/, '.key'));
+const KID_FILE = env('TOKEN_AUTH_KID_FILE', PUBKEY_FILE.replace(/\.pem$/, '.kid'));
+const CLEANUP_EVERY_MS = 86_400_000;
+// off without the api's key; a certificate not named *.pem leaves KEY_FILE equal to it, which is no key
+const CLEANUP_ON = MAX_AGE_MS > 0 && KEY_FILE !== PUBKEY_FILE && fs.existsSync(KEY_FILE) && fs.existsSync(KID_FILE);
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const registryAuth = Buffer.from(
@@ -149,7 +156,7 @@ const runBuild = async ({ src, dest, ref }, signal) => {
 
 // ---- metrics ----
 
-const counts = { builds: 0, failures: 0, seconds: 0, bytes: 0, requests: new Map() };
+const counts = { builds: 0, failures: 0, seconds: 0, bytes: 0, cleaned: 0, requests: new Map() };
 const freeBytes = () => {
   const { bavail, bsize } = fs.statfsSync(ENGINE_DATA);
   return bavail * bsize;
@@ -169,6 +176,7 @@ const metrics = () =>
     delta_build_failures_total: { help: 'Delta builds that failed or timed out.', type: 'counter', value: counts.failures },
     delta_build_seconds_total: { help: 'Time spent in delta builds.', type: 'counter', value: counts.seconds },
     delta_built_bytes_total: { help: 'Size of the delta images built.', type: 'counter', value: counts.bytes },
+    delta_cleanup_deleted_total: { help: 'Old deltas deleted from the registry (DELTA_MAX_AGE_DAYS).', type: 'counter', value: counts.cleaned },
     delta_queue_length: { help: 'Builds waiting behind the running one.', type: 'gauge', value: jobs.waiting() },
     delta_engine_free_bytes: { help: 'Free space in the engine data directory.', type: 'gauge', value: freeBytes() },
     delta_min_free_bytes: { help: 'Builds are refused below this free space (MIN_FREE_GB).', type: 'gauge', value: MIN_FREE_BYTES },
@@ -188,6 +196,85 @@ const jobs = createJobs({
   onBuild,
 });
 const limiter = createLimiter({ max: MAX_BUILDS_PER_HOUR, windowMs: 3600_000 });
+
+// ---- cleanup of old deltas in the registry ----
+
+/** delta ref -> when it was last handed to a device: a delta devices still ask for is kept */
+const served = new Map();
+
+/** Registry API call with a token this service signs itself (see signToken). */
+const registry = async (path, access, method = 'GET') => {
+  const token = signToken({
+    key: fs.readFileSync(KEY_FILE),
+    kid: fs.readFileSync(KID_FILE, 'utf8').trim(),
+    issuer: `api.${TLD}`,
+    audience: REGISTRY,
+    access,
+  });
+  const res = await fetch(`https://${REGISTRY}${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json',
+    },
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) throw new Error(`${method} ${path}: ${res.status}`);
+  return res;
+};
+
+/**
+ * Delete deltas older than DELTA_MAX_AGE_DAYS that no device was given since the last run. A deleted
+ * delta that is asked for again is simply built again. The registry frees the storage only when its
+ * garbage collection runs (docs/delta-updates.md).
+ */
+const cleanup = async () => {
+  const started = Date.now();
+  const recent = started - CLEANUP_EVERY_MS;
+  let deleted = 0;
+  let kept = 0;
+  let errors = 0;
+  let next = '/v2/_catalog?n=1000';
+  while (next) {
+    const page = await registry(next, [{ type: 'registry', name: 'catalog', actions: ['*'] }]);
+    next = /<([^>]+)>/.exec(page.headers.get('link') ?? '')?.[1];
+    for (const repo of (await page.json()).repositories ?? []) {
+      const access = [{ type: 'repository', name: repo, actions: ['pull', 'delete'] }];
+      try {
+        const { tags } = await (await registry(`/v2/${repo}/tags/list`, access)).json();
+        for (const tag of (tags ?? []).filter((t) => DELTA_TAG.test(t))) {
+          const manifest = await registry(`/v2/${repo}/manifests/${tag}`, access);
+          const digest = (await manifest.json()).config?.digest;
+          const config = await (await registry(`/v2/${repo}/blobs/${digest}`, access)).json();
+          if (!staleDelta(tag, config, MAX_AGE_MS) || served.get(`${REGISTRY}/${repo}:${tag}`) > recent) {
+            kept++;
+            continue;
+          }
+          await registry(`/v2/${repo}/manifests/${manifest.headers.get('docker-content-digest')}`, access, 'DELETE');
+          log(`cleanup: deleted ${repo}:${tag} (built ${config.created})`);
+          deleted++;
+        }
+      } catch (e) {
+        // one repository that cannot be read (the catalog also lists deleted ones) must not stop the run
+        if (!/: 404$/.test(e.message)) errors++, log(`cleanup: ${repo}: ${e.message}`);
+      }
+    }
+  }
+  for (const [ref, at] of served) if (at <= recent) served.delete(ref);
+  counts.cleaned += deleted;
+  event({ event: 'cleanup', deleted, kept, errors, seconds: (Date.now() - started) / 1000 });
+};
+
+if (CLEANUP_ON) {
+  const run = () => cleanup().catch((e) => log(`cleanup failed: ${e.message}`));
+  // shortcut: the first run comes a minute after start, when `served` is still empty, so a delta in
+  // use past its age is deleted once after a restart and built again on the next request. Persist
+  // `served` if such rebuilds ever cost too much.
+  setTimeout(run, 60_000).unref();
+  setInterval(run, CLEANUP_EVERY_MS).unref();
+} else if (MAX_AGE_MS > 0) {
+  log(`cleanup of old deltas is off: no token key at ${KEY_FILE}, or no key id at ${KID_FILE}`);
+}
 
 // ---- HTTP ----
 
@@ -246,6 +333,7 @@ const server = http.createServer(async (req, res) => {
     );
     const key = `status="${a.status}",state="${a.state}"`;
     counts.requests.set(key, (counts.requests.get(key) ?? 0) + 1);
+    if (CLEANUP_ON && a.state === 'ready') served.set(a.body.name, Date.now()); // only the cleanup empties it
     event({ event: 'request', status: a.status, result: a.state, why: a.why, src, dest, client, seconds: (Date.now() - started) / 1000 });
     send(res, a.status, a.body);
   } catch (e) {

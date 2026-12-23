@@ -46,6 +46,7 @@ if [ -s "$CA" ]; then
   cp "$CA" "/etc/balena-engine/certs.d/$REGISTRY_HOST/ca.crt"
   cp "$CA" /usr/local/share/ca-certificates/openbalena.crt
   update-ca-certificates >/dev/null 2>&1 || true
+  export NODE_EXTRA_CA_CERTS="$CA" # the server calls the registry itself to delete old deltas
 fi
 
 # a container stopped and started again keeps /var/run: the old pid file would block the engine
