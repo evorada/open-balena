@@ -47,6 +47,8 @@ if [ -s "$CA" ]; then
   update-ca-certificates >/dev/null 2>&1 || true
 fi
 
+# a container stopped and started again keeps /var/run: the old pid file would block the engine
+rm -f /var/run/balena-engine.pid
 balena-engine-daemon \
   --host "unix://${ENGINE_SOCKET:-/var/run/balena-engine.sock}" \
   --data-root /var/lib/balena-engine \
