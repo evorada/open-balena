@@ -39,10 +39,34 @@ The server listens on plain HTTP on `PORT` (8080). `GET /ping` answers 200 while
 responds, and 503 otherwise. Kubernetes deployments set `BALENA_TLD`, `REGISTRY_HOST`,
 `TOKEN_AUTH_BUILDER_TOKEN` and `TOKEN_AUTH_PUB_FILE` directly.
 
+## Response contract
+
+`GET /api/v3/delta?src=<image>&dest=<image>` with `Authorization: Bearer <device registry token>`.
+The Supervisor falls back to a regular pull only on a 4xx answer other than 401. It retries the
+delta forever on any other 5xx, so this server answers 5xx only as the 504 below.
+
+| Situation | Answer to the Supervisor | Supervisor then |
+| --- | --- | --- |
+| Delta is ready | 200 `{"name": "<delta image>"}` | Pulls the delta |
+| Build is queued or running | 504 | Asks again later |
+| Token missing or expired | 401 | Asks again; no regular pull |
+| Token cannot pull src or dest, bad signature, wrong audience | 403 | Regular pull |
+| Build failed within `FAILURE_TTL_SECONDS` (3600) | 400 | Regular pull |
+| Build ran past `BUILD_TIMEOUT_SECONDS` (1800) | 400 until the failure TTL expires | Regular pull |
+| Image not in this registry, or a v2 (rsync) request | 400 | Regular pull |
+| Any unexpected server error | 400 | Regular pull |
+
+Clients whose User-Agent does not start with `Supervisor/` (the host OS updater) always get 200;
+`{"name": ""}` means there is no delta. `lib.test.mjs` has one `contract:` test per row.
+
 ## Local changes
 
 Newest first. List every change to the imported files here.
 
+- `lib.mjs`, `server.mjs`: a missing or expired token answers 401, not 403; the token's audience
+  must be the registry; the request decision (`decide`), the build queue (`createJobs`) and the
+  error wrapper (`respond`) moved into `lib.mjs` so tests cover them; a build that ignores its
+  abort signal still ends at the timeout (T1.3).
 - `entrypoint.sh`: resolve the configuration from `DNS_TLD`, `/balena/<tld>.env` and `/certs`,
   wait for the builder token and the API certificate, and stop with a clear message when they
   never appear (T1.2).

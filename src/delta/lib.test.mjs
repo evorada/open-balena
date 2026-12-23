@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { test } from 'node:test';
-import { answer, checkToken, deltaRef, isSupervisor, parseRef } from './lib.mjs';
+import {
+  answer, checkToken, createJobs, decide, deltaRef, isSupervisor, parseRef, respond, tokenState,
+} from './lib.mjs';
 
 const D = 'sha256:' + 'a'.repeat(64);
 
@@ -63,6 +65,166 @@ test('Supervisor gets the full protocol, other clients always 200', () => {
   assert.equal(answer(true, 'failed').status, 400);
   assert.equal(answer(true, 'invalid').status, 400);
   assert.equal(answer(true, 'denied').status, 403);
-  for (const s of ['building', 'failed', 'invalid', 'denied'])
+  assert.equal(answer(true, 'unauthorized').status, 401);
+  for (const s of ['building', 'failed', 'invalid', 'denied', 'unauthorized'])
     assert.deepEqual(answer(false, s), { status: 200, body: { name: '' } });
+});
+
+test('checkToken checks the audience when one is given', () => {
+  const t = sign({ exp: now + 60, aud: 'registry2.ob.example', access });
+  assert.equal(checkToken(t, publicKey, ['v2/src'], now, 'registry2.ob.example'), null);
+  assert.equal(checkToken(t, publicKey, ['v2/src'], now, 'registry2.other.example'), 'wrong audience');
+  assert.equal(checkToken(t, publicKey, ['v2/src'], now), null);
+});
+
+test('tokenState: only a missing or expired token is retried (401)', () => {
+  assert.equal(tokenState(null), null);
+  for (const r of ['no token', 'token expired', 'token not yet valid']) assert.equal(tokenState(r), 'unauthorized');
+  for (const r of ['bad signature', 'malformed token', 'wrong audience', 'no pull access to v2/x', 'unsupported alg HS256'])
+    assert.equal(tokenState(r), 'denied');
+});
+
+// ---- the response contract, one test per row of the table in README.md ----
+
+const R = 'registry2.ob.example';
+const SRC = `${R}/v2/src@${D}`;
+const DEST = `${R}/v2/dst@${D}`;
+const SUP = 'Supervisor/20.1.2 (Linux; balenaOS 9.4.1; prod)';
+const bearer = (payload) => `Bearer ${sign({ aud: R, ...payload })}`;
+const good = () => bearer({ exp: now + 60, access });
+const tick = () => new Promise((r) => setImmediate(r));
+
+/** A server-like harness: real decide/respond/createJobs, fake engine (run) and registry (exists). */
+const harness = ({ run = () => new Promise(() => {}), inRegistry = false, buildTimeoutMs = 60_000, failureTtlMs = 60_000 } = {}) => {
+  const h = { clock: now * 1000, started: [], inRegistry };
+  const jobs = createJobs({
+    run: (job, signal) => (h.started.push(job.ref), run(job, signal, h)),
+    buildTimeoutMs,
+    failureTtlMs,
+    now: () => h.clock,
+  });
+  h.get = (authorization, { src = SRC, dest = DEST, userAgent = SUP, exists } = {}) =>
+    respond(isSupervisor(userAgent), () =>
+      decide({
+        src, dest, authorization, registry: R, publicKey: () => publicKey, jobs, now: h.clock / 1000,
+        exists: exists ?? (async () => h.inRegistry),
+      }),
+    );
+  return h;
+};
+
+test('contract: delta is ready -> 200 with its name, no build', async () => {
+  const h = harness({ inRegistry: true });
+  const a = await h.get(good());
+  assert.equal(a.status, 200);
+  assert.deepEqual(a.body, { name: deltaRef(SRC, DEST) });
+  assert.equal(h.started.length, 0);
+});
+
+test('contract: build queued or running -> 504, and only one build per delta', async () => {
+  const h = harness();
+  assert.equal((await h.get(good())).status, 504);
+  assert.equal((await h.get(good())).status, 504);
+  await tick();
+  assert.deepEqual(h.started, [deltaRef(SRC, DEST)]);
+});
+
+test('contract: token missing or expired -> 401, no build', async () => {
+  const h = harness();
+  assert.equal((await h.get(undefined)).status, 401);
+  assert.equal((await h.get('Basic abc')).status, 401);
+  assert.equal((await h.get(bearer({ exp: now - 1, access }))).status, 401);
+  await tick();
+  assert.equal(h.started.length, 0);
+});
+
+test('contract: token cannot pull src or dest -> 403, no build', async () => {
+  const h = harness();
+  const onlySrc = [{ type: 'repository', name: 'v2/src', actions: ['pull'] }];
+  const onlyDst = [{ type: 'repository', name: 'v2/dst', actions: ['pull'] }];
+  const otherFleet = [{ type: 'repository', name: 'v2/theirs', actions: ['pull'] }];
+  for (const acc of [onlySrc, onlyDst, otherFleet, []])
+    assert.equal((await h.get(bearer({ exp: now + 60, access: acc }))).status, 403);
+  // a token that can never work must not make the device retry forever
+  const other = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey;
+  assert.equal((await h.get(`Bearer ${sign({ aud: R, exp: now + 60, access }, 'ES256', other)}`)).status, 403);
+  assert.equal((await h.get(`Bearer ${sign({ aud: 'registry2.other.example', exp: now + 60, access })}`)).status, 403);
+  await tick();
+  assert.equal(h.started.length, 0);
+});
+
+test('contract: build failed -> 400 until the failure TTL expires, then it is built again', async () => {
+  const h = harness({ run: async () => { throw new Error('pull failed'); }, failureTtlMs: 1000 });
+  assert.equal((await h.get(good())).status, 504);
+  await tick();
+  const a = await h.get(good());
+  assert.equal(a.status, 400);
+  assert.equal(a.why, 'pull failed');
+  assert.equal(h.started.length, 1);
+  h.clock += 1001;
+  assert.equal((await h.get(good())).status, 504);
+  await tick();
+  assert.equal(h.started.length, 2);
+});
+
+test('contract: a build that succeeds is served from the registry afterwards', async () => {
+  const h = harness({ run: async (_job, _signal, hh) => void (hh.inRegistry = true) });
+  assert.equal((await h.get(good())).status, 504);
+  await tick();
+  assert.equal((await h.get(good())).status, 200);
+  assert.equal(h.started.length, 1);
+});
+
+test('contract: a stuck build ends at the timeout, then 400 until the failure TTL expires', async () => {
+  let aborted = false;
+  const h = harness({
+    run: (_job, signal) => new Promise(() => signal.addEventListener('abort', () => (aborted = true))), // never settles
+    buildTimeoutMs: 20,
+    failureTtlMs: 1000,
+  });
+  assert.equal((await h.get(good())).status, 504);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(aborted, true);
+  const a = await h.get(good());
+  assert.equal(a.status, 400);
+  assert.equal(a.why, 'timeout after 0.02s');
+  // the queue is free again: another delta is built while the first one is still 'failed'
+  const other = `${R}/v2/src2@${D}`;
+  const acc2 = [...access, { type: 'repository', name: 'v2/src2', actions: ['pull'] }];
+  assert.equal((await h.get(bearer({ exp: now + 60, access: acc2 }), { src: other })).status, 504);
+  await tick();
+  assert.equal(h.started.length, 2);
+});
+
+test('contract: any unexpected error -> 400, never 5xx', async () => {
+  const h = harness();
+  const boom = async () => { throw new Error('registry exploded'); };
+  const a = await h.get(good(), { exists: boom });
+  assert.equal(a.status, 400);
+  assert.equal(a.state, 'failed');
+  assert.equal((await respond(true, () => { throw new TypeError('sync'); })).status, 400);
+  assert.equal((await respond(true, () => Promise.reject('not an Error'))).status, 400);
+});
+
+test('contract: invalid requests -> 400 for the Supervisor', async () => {
+  const h = harness();
+  assert.equal((await h.get(good(), { src: null })).status, 400);
+  assert.equal((await h.get(good(), { dest: 'not an image' })).status, 400);
+  assert.equal((await h.get(good(), { src: `evil.example/v2/src@${D}` })).status, 400);
+});
+
+test('contract: no status is 5xx except the 504 for a running build', () => {
+  for (const sup of [true, false])
+    for (const s of ['ready', 'building', 'failed', 'invalid', 'unauthorized', 'denied', 'something new']) {
+      const { status } = answer(sup, s, 'n');
+      assert.ok(status < 500 || (sup && s === 'building' && status === 504), `${s}: ${status}`);
+    }
+});
+
+test('contract: other clients (host OS updater) always get 200, empty name when there is no delta', async () => {
+  const h = harness();
+  const curl = { userAgent: 'curl/8.5.0' };
+  assert.deepEqual((await h.get(undefined, curl)).body, { name: '' });
+  assert.deepEqual((await h.get(good(), curl)).body, { name: '' });
+  assert.equal((await h.get(good(), curl)).status, 200);
 });

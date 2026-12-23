@@ -2,6 +2,7 @@
 //
 // GET /api/v3/delta?src=<image>&dest=<image>, Authorization: Bearer <registry token of the device>
 //   ready    -> 200 {"name": "<registry>/<dest repo>:delta-<hash>"}  (the device pulls that image)
+//   no token, or it expired -> Supervisor: 401 (asks again); other bad tokens: 403 (regular pull)
 //   missing  -> generation starts in the background; Supervisor: 504 (retries later),
 //               others (host OS updater): 200 {"name": ""} = no delta, regular pull
 //   failed   -> Supervisor: 400 (regular pull); retried after FAILURE_TTL
@@ -10,7 +11,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { answer, checkToken, deltaRef, isSupervisor, parseRef } from './lib.mjs';
+import { answer, createJobs, decide, isSupervisor, parseRef, respond } from './lib.mjs';
 
 const env = (name, fallback) => {
   const v = process.env[name] ?? fallback;
@@ -105,55 +106,26 @@ const existsInRegistry = (ref) =>
 
 // ---- build queue ----
 
-/** deltaRef -> {state: 'building'|'failed', at, error} (ready deltas are looked up in the registry) */
-const jobs = new Map();
-const queue = [];
-let running = false;
-
-const build = async ({ src, dest, ref }) => {
-  const started = Date.now();
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), BUILD_TIMEOUT_MS);
+/** One build: pull both images, create the delta, push it. Local images are always removed. */
+const runBuild = async ({ src, dest, ref }, signal) => {
   const { tag } = parseRef(ref);
   try {
     log(`build ${ref}: pull ${src}`);
-    await pull(src, ac.signal);
+    await pull(src, signal);
     log(`build ${ref}: pull ${dest}`);
-    await pull(dest, ac.signal);
+    await pull(dest, signal);
     log(`build ${ref}: delta`);
-    await engine('POST', `/images/delta?src=${q(src)}&dest=${q(dest)}&t=${q(ref)}`, {
-      stream: true,
-      signal: ac.signal,
-    });
+    await engine('POST', `/images/delta?src=${q(src)}&dest=${q(dest)}&t=${q(ref)}`, { stream: true, signal });
     log(`build ${ref}: push`);
     const name = ref.slice(0, ref.length - tag.length - 1);
-    await engine('POST', `/images/${q(name)}/push?tag=${q(tag)}`, { auth: true, stream: true, signal: ac.signal });
-    jobs.delete(ref);
-    log(`build ${ref}: done in ${Math.round((Date.now() - started) / 1000)}s`);
-  } catch (e) {
-    const error = ac.signal.aborted ? `timeout after ${BUILD_TIMEOUT_MS / 1000}s` : e.message;
-    jobs.set(ref, { state: 'failed', at: Date.now(), error });
-    log(`build ${ref}: FAILED: ${error}`);
+    await engine('POST', `/images/${q(name)}/push?tag=${q(tag)}`, { auth: true, stream: true, signal });
   } finally {
-    clearTimeout(timer);
     // no local cache: the next delta pulls again (fast, same cluster), disk stays bounded
     await Promise.all([removeImage(ref), removeImage(src), removeImage(dest)]);
   }
 };
 
-const runQueue = async () => {
-  if (running) return;
-  running = true;
-  while (queue.length) await build(queue.shift());
-  running = false;
-};
-
-const enqueue = (src, dest, ref) => {
-  jobs.set(ref, { state: 'building', at: Date.now() });
-  queue.push({ src, dest, ref });
-  log(`queued ${ref} (${src} -> ${dest}), ${queue.length} waiting`);
-  runQueue();
-};
+const jobs = createJobs({ run: runBuild, buildTimeoutMs: BUILD_TIMEOUT_MS, failureTtlMs: FAILURE_TTL_MS, log });
 
 // ---- HTTP ----
 
@@ -164,23 +136,6 @@ try {
   console.error(`delta: cannot read the API token-auth certificate ${PUBKEY_FILE}: ${e.message}`);
   process.exit(1);
 }
-
-const deltaState = async (src, dest, authorization) => {
-  const s = parseRef(src);
-  const d = parseRef(dest);
-  if (!s || !d || s.registry !== REGISTRY || d.registry !== REGISTRY) return { state: 'invalid', why: 'not our registry' };
-  const token = /^Bearer\s+(\S+)$/i.exec(authorization ?? '')?.[1];
-  const denied = token ? checkToken(token, readPublicKey(), [s.repo, d.repo]) : 'no token';
-  if (denied) return { state: 'denied', why: denied };
-
-  const ref = deltaRef(src, dest);
-  const job = jobs.get(ref);
-  if (job?.state === 'building') return { state: 'building', ref };
-  if (job?.state === 'failed' && Date.now() - job.at < FAILURE_TTL_MS) return { state: 'failed', ref, why: job.error };
-  if (await existsInRegistry(ref)) return { state: 'ready', ref };
-  enqueue(src, dest, ref);
-  return { state: 'building', ref };
-};
 
 const send = (res, status, body) => {
   res.writeHead(status, { 'Content-Type': 'application/json' });
@@ -195,24 +150,38 @@ const server = http.createServer(async (req, res) => {
       (e) => send(res, 503, { message: `engine: ${e.message}` }),
     );
   }
+  const supervisor = isSupervisor(req.headers['user-agent']);
+  const client = supervisor ? 'supervisor' : req.headers['user-agent'];
   try {
-    const supervisor = isSupervisor(req.headers['user-agent']);
     if (req.method !== 'GET' || !/^\/api\/v\d+\/delta$/.test(url.pathname)) return send(res, 404, { message: 'not found' });
     const src = url.searchParams.get('src');
     const dest = url.searchParams.get('dest');
     if (url.pathname !== '/api/v3/delta') {
-      log(`v2 delta requested (${req.headers['user-agent']}): only v3 is supported, set BALENA_SUPERVISOR_DELTA_VERSION=3`);
+      log(`v2 delta requested (${client}): only v3 is supported, set BALENA_SUPERVISOR_DELTA_VERSION=3`);
       const a = answer(supervisor, 'invalid');
       return send(res, a.status, a.body);
     }
-    const r = await deltaState(src, dest, req.headers.authorization);
-    const a = answer(supervisor, r.state, r.ref);
-    log(`${a.status} ${r.state}${r.why ? ` (${r.why})` : ''} ${supervisor ? 'supervisor' : req.headers['user-agent']} ${src} -> ${dest}`);
+    const a = await respond(
+      supervisor,
+      () =>
+        decide({
+          src,
+          dest,
+          authorization: req.headers.authorization,
+          registry: REGISTRY,
+          publicKey: readPublicKey,
+          jobs,
+          exists: existsInRegistry,
+        }),
+      log,
+    );
+    log(`${a.status} ${a.state}${a.why ? ` (${a.why})` : ''} ${client} ${src} -> ${dest}`);
     send(res, a.status, a.body);
   } catch (e) {
+    // last resort (respond() already maps errors): never 5xx, the Supervisor would retry forever
     log(`error: ${e.message}`);
-    // our own errors: never 502/504 (the Supervisor would wait forever); it falls back on 400
-    const a = answer(isSupervisor(req.headers['user-agent']), 'failed');
+    if (res.headersSent) return res.end();
+    const a = answer(supervisor, 'failed');
     send(res, a.status, a.body);
   }
 });
@@ -220,4 +189,6 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () =>
   log(`delta server on :${PORT}, registry ${REGISTRY}, engine ${ENGINE_SOCKET}`),
 );
+// a stray rejection must not take the server down mid-build
+process.on('unhandledRejection', (e) => log(`unhandled rejection: ${e?.message ?? e}`));
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => server.close(() => process.exit(0)));
