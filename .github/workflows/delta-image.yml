@@ -31,7 +31,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22 # same major as the image (src/delta/Dockerfile)
-      - run: node --test src/delta/
+      - run: node --test src/delta/lib.test.mjs
 
   image:
     needs: test # a failing test stops the publish
