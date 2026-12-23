@@ -105,6 +105,7 @@ These are all the files it adds or changes:
 | `src/haproxy/haproxy.cfg` | added: host `delta.` in both frontends, `delta-backend` |
 | `src/balena-tests/balena.sh` | added: `check_delta_update` and its call; `deploy_release` takes an argument |
 | `.github/renovate.json` | added: one manager and one rule for balena-engine |
+| `.github/workflows/flowzone.yml` | added: one `if:` line, Flowzone runs only in the upstream repository |
 | `README.md` | changed: two lines in "Differences between openBalena and balenaCloud" |
 
 To take a new upstream release:
@@ -113,12 +114,12 @@ To take a new upstream release:
 git remote add upstream https://github.com/balena-io/open-balena.git   # once
 git fetch upstream --tags
 git checkout master
-git rebase upstream/master        # or: git merge upstream/master
+git merge upstream/master
 node --test src/delta/lib.test.mjs
 ```
 
-Conflicts can only come from the last five files in the table; each change there is a small added
-block. After the rebase, start the stack and run the delta check in `src/balena-tests/balena.sh`
+Conflicts can only come from the last six files in the table; each change there is a small added
+block. After the merge, start the stack and run the delta check in `src/balena-tests/balena.sh`
 (or deploy two releases to a test fleet and look for `Delta applied successfully`).
 
 Two versions need a look when they move:
