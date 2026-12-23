@@ -21,9 +21,10 @@ const b64url = (s) => Buffer.from(s, 'base64url');
 
 /**
  * Verify a registry token issued by the openBalena api (/auth/v1/token, ES256) and that it may pull
- * every repo in `repos`. Returns null when valid, else the reason.
+ * every repo in `repos`. With `audience` (the registry host) the token must be issued for it.
+ * Returns null when valid, else the reason.
  */
-export const checkToken = (token, publicKey, repos, now = Date.now() / 1000) => {
+export const checkToken = (token, publicKey, repos, now = Date.now() / 1000, audience) => {
   const parts = (token ?? '').split('.');
   if (parts.length !== 3) return 'malformed token';
   let header, payload;
@@ -43,6 +44,7 @@ export const checkToken = (token, publicKey, repos, now = Date.now() / 1000) => 
   if (!ok) return 'bad signature';
   if (typeof payload.exp === 'number' && payload.exp < now) return 'token expired';
   if (typeof payload.nbf === 'number' && payload.nbf > now + 60) return 'token not yet valid';
+  if (audience != null && ![payload.aud].flat().includes(audience)) return 'wrong audience';
   const access = Array.isArray(payload.access) ? payload.access : [];
   for (const repo of repos) {
     const grant = access.find((a) => a?.type === 'repository' && a?.name === repo);
@@ -58,12 +60,127 @@ export const checkToken = (token, publicKey, repos, now = Date.now() / 1000) => 
  */
 export const isSupervisor = (userAgent) => /^Supervisor\//.test(userAgent ?? '');
 
-/** HTTP answer for a delta state: {status, body}. state: ready | building | failed | invalid | denied. */
+/**
+ * Delta state for a checkToken reason. A missing or expired token is 'unauthorized' (401: the Supervisor
+ * asks again with a fresh token). Every other reason is 'denied' (403: regular pull): a token that can
+ * never work, such as a bad signature or no pull access, must not keep a device retrying forever.
+ * 'token not yet valid' is denied too: it means this server's clock is behind the api's, and a new
+ * token would be refused the same way.
+ */
+export const tokenState = (reason) =>
+  reason == null ? null : /^(no token|token expired)$/.test(reason) ? 'unauthorized' : 'denied';
+
+/**
+ * HTTP answer for a delta state: {status, body}.
+ * state: ready | building | failed | invalid | unauthorized | denied.
+ *
+ * What the Supervisor does with each status (balena-supervisor src/lib/docker-utils.ts):
+ *   200 pulls the delta; 502/504 waits and asks again; 401 retries the request; any other 4xx
+ *   falls back to a regular pull; any other 5xx is retried forever. So apart from the 504 for
+ *   "building", this server never answers 5xx on the delta API.
+ */
 export const answer = (supervisor, state, name) => {
   if (state === 'ready') return { status: 200, body: { name } };
   if (!supervisor) return { status: 200, body: { name: '' } };
   if (state === 'building') return { status: 504, body: { message: 'delta is being generated, retry later' } };
-  // 403/400 (not 401) make the Supervisor fall back to a regular pull instead of retrying forever
+  if (state === 'unauthorized') return { status: 401, body: { message: 'token missing or expired' } };
   if (state === 'denied') return { status: 403, body: { message: 'access denied' } };
   return { status: 400, body: { message: state === 'failed' ? 'delta generation failed' : 'no delta possible' } };
+};
+
+/**
+ * Build queue: one build at a time. `run(job, signal)` does the work for job {src, dest, ref}; it must
+ * stop when `signal` aborts. A build that throws, or runs past buildTimeoutMs, is 'failed' for
+ * failureTtlMs, then it may be queued again.
+ */
+export const createJobs = ({ run, buildTimeoutMs, failureTtlMs, log = () => {}, now = Date.now }) => {
+  /** ref -> {state: 'building'|'failed', at, error} (ready deltas are looked up in the registry) */
+  const jobs = new Map();
+  const queue = [];
+  let running = false;
+
+  const build = async (job) => {
+    const started = now();
+    const ac = new AbortController();
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        ac.abort();
+        reject(new Error(`timeout after ${buildTimeoutMs / 1000}s`));
+      }, buildTimeoutMs);
+    });
+    try {
+      // the race ends the build at the timeout even if run() ignores the abort signal
+      await Promise.race([run(job, ac.signal), timeout]);
+      jobs.delete(job.ref);
+      log(`build ${job.ref}: done in ${Math.round((now() - started) / 1000)}s`);
+    } catch (e) {
+      const error = ac.signal.aborted ? `timeout after ${buildTimeoutMs / 1000}s` : (e?.message ?? String(e));
+      jobs.set(job.ref, { state: 'failed', at: now(), error });
+      log(`build ${job.ref}: FAILED: ${error}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const runQueue = async () => {
+    if (running) return;
+    running = true;
+    while (queue.length) await build(queue.shift());
+    running = false;
+  };
+
+  return {
+    /** {state: 'building'} | {state: 'failed', error} | null (unknown, or its failure has expired) */
+    state: (ref) => {
+      const job = jobs.get(ref);
+      if (job?.state === 'building') return { state: 'building' };
+      if (job?.state === 'failed' && now() - job.at < failureTtlMs) return { state: 'failed', error: job.error };
+      return null;
+    },
+    enqueue: (job) => {
+      // requests that arrive while decide() awaits the registry lookup all get here: build once
+      if (jobs.get(job.ref)?.state === 'building') return;
+      jobs.set(job.ref, { state: 'building', at: now() });
+      queue.push(job);
+      log(`queued ${job.ref} (${job.src} -> ${job.dest}), ${queue.length} waiting`);
+      runQueue();
+    },
+  };
+};
+
+/**
+ * State of the delta src -> dest for one request: {state, ref?, why?}. Starts a build when the delta
+ * is neither in the registry nor being built. `publicKey()` returns the api's token-auth key,
+ * `exists(ref)` resolves whether the delta image is in the registry.
+ */
+export const decide = async ({ src, dest, authorization, registry, publicKey, jobs, exists, now }) => {
+  const s = parseRef(src);
+  const d = parseRef(dest);
+  if (!s || !d || s.registry !== registry || d.registry !== registry) return { state: 'invalid', why: 'not our registry' };
+  const token = /^Bearer\s+(\S+)$/i.exec(authorization ?? '')?.[1];
+  const reason = token ? checkToken(token, publicKey(), [s.repo, d.repo], now, registry) : 'no token';
+  if (reason) return { state: tokenState(reason), why: reason };
+
+  const ref = deltaRef(src, dest);
+  const job = jobs.state(ref);
+  if (job) return { state: job.state, ref, why: job.error };
+  if (await exists(ref)) return { state: 'ready', ref };
+  jobs.enqueue({ src, dest, ref });
+  return { state: 'building', ref };
+};
+
+/**
+ * Answer for one delta request: run `decideFn` and map its state. Anything it throws becomes 'failed'
+ * (400 for the Supervisor), never a 5xx.
+ */
+export const respond = async (supervisor, decideFn, log = () => {}) => {
+  let r;
+  try {
+    r = await decideFn();
+  } catch (e) {
+    log(`error: ${e?.message ?? e}`);
+    r = { state: 'failed', why: 'internal error' };
+  }
+  return { ...answer(supervisor, r.state, r.ref), state: r.state, why: r.why };
 };
