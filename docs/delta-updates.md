@@ -102,11 +102,14 @@ Deleting a delta removes its tag and manifest. The registry frees the storage on
 collection runs, which nothing in the stack does by itself:
 
 ```bash
+docker compose stop delta
 docker compose exec registry docker-registry garbage-collect /etc/docker-registry.yml
+docker compose start delta
 ```
 
-Run it when no release is being pushed: an upload in progress can lose layers. Add `--dry-run` to
-see what it would remove. It also removes layers of image repositories the API has deleted.
+Run it when no release is being pushed, and with the `delta` service stopped as above: an upload in
+progress can lose layers, and a delta pushed at that moment would stay in the registry broken. Devices
+do regular pulls while the service is stopped. Add `--dry-run` to see what it would remove. It also removes layers of image repositories the API has deleted.
 
 ## Check the access rules
 

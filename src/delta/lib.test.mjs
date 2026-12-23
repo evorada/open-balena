@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { test } from 'node:test';
 import {
-  answer, checkToken, createJobs, signToken, staleDelta,
+  answer, checkToken, createJobs, signToken, staleDelta, DELTA_TAG,
   createLimiter, decide, deltaRef, isSupervisor, parseRef, prometheus, respond, tokenState,
 } from './lib.mjs';
 
@@ -320,4 +320,6 @@ test('cleanup: only a delta older than the limit is stale; release images never 
   // no readable date: kept
   assert.equal(staleDelta(tag, { config: delta.config }, 0, at), false);
   assert.equal(staleDelta(tag, null, 0, at), false);
+  // every tag deltaRef makes is one the cleanup looks at
+  assert.match(deltaRef(SRC, DEST).split(':').pop(), DELTA_TAG);
 });

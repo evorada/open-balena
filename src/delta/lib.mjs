@@ -239,12 +239,15 @@ export const signToken = ({ key, kid, issuer, audience, access, now = Date.now()
   return `${head}.${crypto.sign('sha256', Buffer.from(head), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`;
 };
 
+/** The tags deltaRef makes. The cleanup reads no other tag. */
+export const DELTA_TAG = /^delta-[0-9a-f]{16}$/;
+
 /**
  * True when the image tagged `tag` with image config `config` is a delta older than maxAgeMs.
  * Release images never match: they have no delta-<hash> tag and no io.resin.delta.base label (the
  * engine sets it on every delta). A config without a readable date is kept.
  */
 export const staleDelta = (tag, config, maxAgeMs, now = Date.now()) =>
-  /^delta-[0-9a-f]{16}$/.test(tag) &&
+  DELTA_TAG.test(tag) &&
   config?.config?.Labels?.['io.resin.delta.base'] != null &&
   now - Date.parse(config.created) > maxAgeMs;

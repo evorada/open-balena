@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { answer, createJobs, createLimiter, decide, isSupervisor, parseRef, prometheus, respond, signToken, staleDelta } from './lib.mjs';
+import { answer, createJobs, createLimiter, decide, isSupervisor, parseRef, prometheus, respond, signToken, staleDelta, DELTA_TAG } from './lib.mjs';
 
 const env = (name, fallback) => {
   const v = process.env[name] ?? fallback;
@@ -47,6 +47,8 @@ const MAX_AGE_MS = num('DELTA_MAX_AGE_DAYS', '30') * 86_400_000; // 0: old delta
 const KEY_FILE = env('TOKEN_AUTH_KEY_FILE', PUBKEY_FILE.replace(/\.pem$/, '.key'));
 const KID_FILE = env('TOKEN_AUTH_KID_FILE', PUBKEY_FILE.replace(/\.pem$/, '.kid'));
 const CLEANUP_EVERY_MS = 86_400_000;
+// off without the api's key; a certificate not named *.pem leaves KEY_FILE equal to it, which is no key
+const CLEANUP_ON = MAX_AGE_MS > 0 && KEY_FILE !== PUBKEY_FILE && fs.existsSync(KEY_FILE) && fs.existsSync(KID_FILE);
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const registryAuth = Buffer.from(
@@ -240,7 +242,7 @@ const cleanup = async () => {
       const access = [{ type: 'repository', name: repo, actions: ['pull', 'delete'] }];
       try {
         const { tags } = await (await registry(`/v2/${repo}/tags/list`, access)).json();
-        for (const tag of (tags ?? []).filter((t) => t.startsWith('delta-'))) {
+        for (const tag of (tags ?? []).filter((t) => DELTA_TAG.test(t))) {
           const manifest = await registry(`/v2/${repo}/manifests/${tag}`, access);
           const digest = (await manifest.json()).config?.digest;
           const config = await (await registry(`/v2/${repo}/blobs/${digest}`, access)).json();
@@ -263,17 +265,15 @@ const cleanup = async () => {
   event({ event: 'cleanup', deleted, kept, errors, seconds: (Date.now() - started) / 1000 });
 };
 
-if (MAX_AGE_MS > 0) {
-  if (fs.existsSync(KEY_FILE) && fs.existsSync(KID_FILE)) {
-    const run = () => cleanup().catch((e) => log(`cleanup failed: ${e.message}`));
-    // shortcut: the first run comes a minute after start, when `served` is still empty, so a delta in
-    // use past its age is deleted once after a restart and built again on the next request. Persist
-    // `served` if such rebuilds ever cost too much.
-    setTimeout(run, 60_000).unref();
-    setInterval(run, CLEANUP_EVERY_MS).unref();
-  } else {
-    log(`cleanup of old deltas is off: ${KEY_FILE} or ${KID_FILE} is missing`);
-  }
+if (CLEANUP_ON) {
+  const run = () => cleanup().catch((e) => log(`cleanup failed: ${e.message}`));
+  // shortcut: the first run comes a minute after start, when `served` is still empty, so a delta in
+  // use past its age is deleted once after a restart and built again on the next request. Persist
+  // `served` if such rebuilds ever cost too much.
+  setTimeout(run, 60_000).unref();
+  setInterval(run, CLEANUP_EVERY_MS).unref();
+} else if (MAX_AGE_MS > 0) {
+  log(`cleanup of old deltas is off: no token key at ${KEY_FILE}, or no key id at ${KID_FILE}`);
 }
 
 // ---- HTTP ----
@@ -333,7 +333,7 @@ const server = http.createServer(async (req, res) => {
     );
     const key = `status="${a.status}",state="${a.state}"`;
     counts.requests.set(key, (counts.requests.get(key) ?? 0) + 1);
-    if (a.state === 'ready') served.set(a.body.name, Date.now());
+    if (CLEANUP_ON && a.state === 'ready') served.set(a.body.name, Date.now()); // only the cleanup empties it
     event({ event: 'request', status: a.status, result: a.state, why: a.why, src, dest, client, seconds: (Date.now() - started) / 1000 });
     send(res, a.status, a.body);
   } catch (e) {
