@@ -40,6 +40,9 @@ balena env set BALENA_SUPERVISOR_DELTA_VERSION 3 --fleet <fleet>
 Both are needed. Without the second one the Supervisor asks for version 2 deltas, which this service
 does not make, and does a regular pull.
 
+The commands print nothing. `balena env list --fleet <fleet> --config` shows both variables (without
+`--config` they are not listed).
+
 Then deploy a release as usual. Devices move from their current release to the new one by delta.
 
 ## Check that a delta was used
@@ -47,28 +50,43 @@ Then deploy a release as usual. Devices move from their current release to the n
 On the device, or in a host OS terminal:
 
 ```bash
-journalctl -u balena-supervisor | grep -i delta
+journalctl --no-pager -u balena-supervisor | grep -i delta
 ```
 
-A delta update shows:
+A delta update shows lines that contain:
 
 ```
 Applying balena delta: registry2.<your domain>/v2/…:delta-…
 Delta applied successfully
 ```
 
-`Delta still processing remotely` before these lines means the device waited for the build.
-`Falling back to regular pull due to delta server error` means no delta was used.
+Each line starts with the image names. Lines with `Delta image download`, `Starting delta to` and
+`Using registry auth token` around them are normal. `Delta still processing remotely` before these
+lines means the device waited for the build. `Falling back to regular pull due to delta server
+error` means no delta was used.
 
-On the server, `docker compose logs delta` shows one line per request with the answer and the reason.
+On the server, `docker compose logs delta` shows one JSON line per request:
+
+```
+{"time":"…","event":"request","status":504,"result":"building",…,"client":"supervisor",…}
+{"time":"…","event":"build","result":"ok",…,"delta":"registry2.<your domain>/v2/…:delta-…","seconds":2.3,"bytes":1049}
+{"time":"…","event":"request","status":200,"result":"ready",…,"client":"supervisor",…}
+```
+
+504 `building` followed by 200 `ready` is the normal course of a first request: 504 is how the
+service tells the device to ask again. The engine's own warnings between these lines (`failed to
+mount layer`, `reference for unknown type`) are harmless.
 
 ## Disable
 
 ```bash
+balena env list --fleet <fleet> --config
 balena env rm <id of BALENA_SUPERVISOR_DELTA> --config
 ```
 
-Find the id with `balena env list --fleet <fleet> --config`. Devices go back to regular pulls. To
+The first command shows the id; the second asks you to confirm (add `--yes` in a script). Devices go
+back to regular pulls. `BALENA_SUPERVISOR_DELTA_VERSION` can stay: it does nothing without the first
+variable. To
 switch deltas off for every fleet at once, stop the service: `docker compose stop delta`.
 
 ## Known limits
